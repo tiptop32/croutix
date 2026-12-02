@@ -12,7 +12,7 @@ sing-box устанавливается отдельно через Homebrew. `t
 
 ## Быстрый старт
 
-Остановите прежний VPN-клиент перед установкой. Боевой VLESS URI передавайте только через stdin.
+Остановите прежний VPN-клиент перед установкой. Боевой VPN URI (VLESS или `ss://`) передавайте только через stdin.
 
 `make install` ставит бинарь в `/usr/local/bin` с владельцем root, а не через `go install`: так его видит `sudo`, а geo-демон от root не запускает файл из каталога, куда пишет пользователь.
 
@@ -107,7 +107,7 @@ log_level: warn
 | `twarp up` | Включить туннель: apply и start. Без sudo — через twarpd. |
 | `twarp down` | Выключить туннель и автозапуск после перезагрузки. Без sudo — через twarpd. |
 | `twarp` | Без аргументов в терминале открывает TUI, иначе печатает справку. |
-| `twarp import [--name TUNNEL]` | Сохранить VLESS URI из stdin. Без `--name` обновляет основной VPN. Не запускать под sudo. |
+| `twarp import [--name TUNNEL]` | Сохранить VPN URI из stdin: VLESS (REALITY или TLS/xhttp) или Shadowsocks (`ss://`, профиль Outline). Без `--name` обновляет основной VPN. Не запускать под sudo. |
 | `twarp xray {install\|uninstall} TUNNEL` | Запустить или удалить пользовательский LaunchAgent Xray для дополнительного VPN. Без sudo. |
 | `twarp render [--out DIR]` | Вывести замаскированный `config.json` или записать полный конфиг и `rules/gateway-ip.json` в `DIR`. |
 | `twarp apply` | Перегенерировать конфиг, проверить его через sing-box, перезагрузить или запустить демон и обновить `/etc/resolver` для `gateway.domains`. Без sudo — через twarpd. |
@@ -202,7 +202,7 @@ twarp render
 
 #### Дополнительный VPN через Xray
 
-Если профиль VLESS REALITY работает в Xray, но не в sing-box, добавьте `xray` в настройки этого туннеля. Основной VPN и системный TUN остаются в sing-box.
+Если профиль VLESS REALITY работает в Xray, но не в sing-box, добавьте `xray` в настройки этого туннеля. Xray поддерживает только VLESS-профили: туннель с `ss://` URI требует `twarp apply` без `xray` в настройках. Основной VPN и системный TUN остаются в sing-box.
 
 ```yaml
 vpn:

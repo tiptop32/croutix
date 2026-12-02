@@ -106,6 +106,9 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 		}
 		outbound.Tag = tunnel.Tag()
 		if tunnel.Xray != nil {
+			if outbound.Type != "vless" {
+				return nil, fmt.Errorf("VPN tunnel %q: xray supports only VLESS profiles", tunnel.Name)
+			}
 			if secrets.ClashSecret == "" {
 				return nil, fmt.Errorf("VPN tunnel %q: generate local credentials with twarp import", tunnel.Name)
 			}

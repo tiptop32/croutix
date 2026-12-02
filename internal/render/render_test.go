@@ -414,6 +414,46 @@ func TestRenderedNamedVLESSAndHTTPSDNSPassSingBoxCheck(t *testing.T) {
 	}
 }
 
+func TestRenderedShadowsocksConfigPassesSingBoxCheck(t *testing.T) {
+	out := t.TempDir()
+	createGeoRuleSets(t, out)
+	cfg := testConfig()
+	secrets := testSecrets(t)
+	secrets.VPNURI = "ss://" + base64.RawURLEncoding.EncodeToString([]byte("2022-blake3-aes-256-gcm:"+base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")))) + "@ss.example.com:8388#Outline"
+	opts := render.Options{Paths: config.Paths{Out: out}, Inbound: render.InboundTUN}
+	data, err := render.Render(cfg, secrets, testPrefixes(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var generated singbox.Config
+	if err := json.Unmarshal(data, &generated); err != nil {
+		t.Fatal(err)
+	}
+	for _, outbound := range generated.Outbounds {
+		if outbound.Tag != "vpn" || outbound.Type != "shadowsocks" {
+			continue
+		}
+		if outbound.Server != "ss.example.com" || outbound.ServerPort != 8388 ||
+			outbound.Method != "2022-blake3-aes-256-gcm" {
+			t.Fatalf("wrong shadowsocks outbound: %+v", outbound)
+		}
+		wantPassword := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+		if outbound.Password != wantPassword {
+			t.Fatalf("wrong password: got %q", outbound.Password)
+		}
+	}
+	if err := render.WriteRuleSet(opts.Paths.RulesDir(), testPrefixes()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(out, "config.json")
+	if err := render.WriteConfig(path, data); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(singBox(t), "check", "--config", path).CombinedOutput(); err != nil {
+		t.Fatalf("sing-box check: %v\n%s", err, output)
+	}
+}
+
 func TestLegacyPrimaryVPNRulesKeepTheirPlaceBehindNamedTunnels(t *testing.T) {
 	out := t.TempDir()
 	createGeoPlaceholders(t, out)

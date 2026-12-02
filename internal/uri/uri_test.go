@@ -85,14 +85,16 @@ func TestParseRejectsInvalidURIs(t *testing.T) {
 		wantError string
 	}{
 		{
-			name:      "Shadowsocks scheme",
-			edit:      func(string) string { return "ss://synthetic" },
-			wantError: "unsupported scheme",
-		},
-		{
 			name:      "VMess scheme",
 			edit:      func(string) string { return "vmess://synthetic" },
 			wantError: "unsupported scheme",
+		},
+		{
+			name: "ss with plugin parameter",
+			edit: func(string) string {
+				return "ss://" + ssSIP002Userinfo("aes-256-gcm", "synthetic") + ":simple-obfs@example.com:8388#synthetic"
+			},
+			wantError: "shadowsocks plugins are not supported",
 		},
 		{
 			name:      "non-REALITY security",
@@ -346,6 +348,141 @@ func TestParseErrorDoesNotExposeCredentials(t *testing.T) {
 			t.Fatalf("Parse() error exposes a credential: %q", err)
 		}
 	}
+}
+
+func TestParseShadowsocksSIP002(t *testing.T) {
+	t.Parallel()
+
+	raw := "ss://" + ssSIP002Userinfo("2022-blake3-aes-256-gcm", "synthetic-password") + "@ss.example.com:8388#Outline"
+	outbound, err := uri.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	want := singbox.Outbound{
+		Type: "shadowsocks", Tag: "vpn", Server: "ss.example.com", ServerPort: 8388,
+		Method: "2022-blake3-aes-256-gcm", Password: "synthetic-password",
+		DomainResolver: "direct",
+	}
+	if !reflect.DeepEqual(outbound, want) {
+		t.Fatalf("Parse() = %+v, want %+v", outbound, want)
+	}
+}
+
+func TestParseShadowsocksOutlinePaddedUserinfo(t *testing.T) {
+	t.Parallel()
+
+	// Outline pads the websafe base64 userinfo with '=' and appends query
+	// parameters (outline=1, prefix=...); both must parse.
+	userinfo := base64.RawURLEncoding.EncodeToString([]byte("chacha20-ietf-poly1305:synthetic-password"))
+	raw := "ss://" + userinfo + "=@ss.example.com:50562/?outline=1&prefix=%16%03%01#Outline"
+	outbound, err := uri.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if outbound.Server != "ss.example.com" || outbound.ServerPort != 50562 ||
+		outbound.Method != "chacha20-ietf-poly1305" || outbound.Password != "synthetic-password" {
+		t.Fatalf("Parse() = %+v", outbound)
+	}
+}
+
+func TestParseShadowsocksLegacy(t *testing.T) {
+	t.Parallel()
+
+	payload := base64.URLEncoding.WithPadding(base64.NoPadding).EncodeToString([]byte("chacha20-ietf-poly1305:synthetic-password@ss.example.com:8388#Outline"))
+	outbound, err := uri.Parse("ss://" + payload)
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	want := singbox.Outbound{
+		Type: "shadowsocks", Tag: "vpn", Server: "ss.example.com", ServerPort: 8388,
+		Method: "chacha20-ietf-poly1305", Password: "synthetic-password",
+		DomainResolver: "direct",
+	}
+	if !reflect.DeepEqual(outbound, want) {
+		t.Fatalf("Parse() = %+v, want %+v", outbound, want)
+	}
+}
+
+func TestParseRejectsInvalidShadowsocks(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		raw       string
+		wantError string
+	}{
+		{
+			name:      "malformed userinfo",
+			raw:       "ss://not-base64!!@ss.example.com:8388#synthetic",
+			wantError: "invalid Shadowsocks userinfo",
+		},
+		{
+			name:      "userinfo without separator",
+			raw:       "ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm")) + "@ss.example.com:8388",
+			wantError: "invalid Shadowsocks credentials",
+		},
+		{
+			name:      "empty password",
+			raw:       "ss://" + ssSIP002Userinfo("aes-256-gcm", "") + "@ss.example.com:8388",
+			wantError: "invalid Shadowsocks credentials",
+		},
+		{
+			name:      "unsupported stream cipher",
+			raw:       "ss://" + ssSIP002Userinfo("rc4-md5", "synthetic") + "@ss.example.com:8388",
+			wantError: "unsupported Shadowsocks method",
+		},
+		{
+			name:      "missing port",
+			raw:       "ss://" + ssSIP002Userinfo("aes-256-gcm", "synthetic") + "@ss.example.com",
+			wantError: "invalid port",
+		},
+		{
+			name:      "bad host",
+			raw:       "ss://" + ssSIP002Userinfo("aes-256-gcm", "synthetic") + "@bad_host:8388",
+			wantError: "invalid host",
+		},
+		{
+			name:      "legacy without fragment",
+			raw:       "ss://" + base64.StdEncoding.WithPadding(base64.NoPadding).EncodeToString([]byte("aes-256-gcm:synthetic@ss.example.com:8388")),
+			wantError: "invalid Shadowsocks URI encoding",
+		},
+		{
+			name:      "legacy not base64",
+			raw:       "ss://synthetic-not-base64",
+			wantError: "invalid Shadowsocks URI encoding",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := uri.Parse(test.raw)
+			if err == nil {
+				t.Fatalf("Parse() error = nil, want %q", test.wantError)
+			}
+			if !strings.Contains(err.Error(), test.wantError) {
+				t.Fatalf("Parse() error = %q, want %q", err, test.wantError)
+			}
+		})
+	}
+}
+
+func TestParseShadowsocksErrorDoesNotExposeCredentials(t *testing.T) {
+	t.Parallel()
+
+	password := "synthetic-password-value"
+	raw := "ss://" + ssSIP002Userinfo("bad-method-with-password", password) + "@ss.example.com:8388#Outline"
+	_, err := uri.Parse(raw)
+	if err == nil {
+		t.Fatal("Parse() error = nil, want an error")
+	}
+	if strings.Contains(err.Error(), password) {
+		t.Fatalf("Parse() error exposes the password: %q", err)
+	}
+}
+
+func ssSIP002Userinfo(method, password string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(method + ":" + password))
 }
 
 func randomUUID(t *testing.T) string {

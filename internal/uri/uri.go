@@ -21,8 +21,99 @@ var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 // a REALITY client without uTLS ("uTLS is required by reality client").
 const defaultFingerprint = "chrome"
 
-// Parse converts a VLESS REALITY or TLS URI into a VPN outbound.
+// Parse converts a supported VPN share URI into a VPN outbound: VLESS
+// REALITY/TLS or Shadowsocks (SIP002 and legacy base64 forms).
 func Parse(raw string) (singbox.Outbound, error) {
+	if strings.HasPrefix(raw, "ss://") {
+		return parseSS(raw)
+	}
+	return parseVLESS(raw)
+}
+
+// allowedSSMethods are the AEAD ciphers sing-box accepts for a remote
+// Shadowsocks server. Stream ciphers (rc4, chacha20, ...) are excluded.
+var allowedSSMethods = map[string]bool{
+	"aes-128-gcm": true, "aes-192-gcm": true, "aes-256-gcm": true,
+	"chacha20-ietf-poly1305": true, "xchacha20-ietf-poly1305": true,
+	"2022-blake3-aes-128-gcm": true, "2022-blake3-aes-256-gcm": true,
+	"2022-blake3-chacha20-poly1305": true, "none": true,
+}
+
+// parseSS parses an ss:// URI into a Shadowsocks outbound. Outline shares the
+// SIP002 form ss://base64url(method:password)@host:port#name; some generators
+// emit the legacy form ss://base64(method:password@host:port)#name.
+func parseSS(raw string) (singbox.Outbound, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return singbox.Outbound{}, errors.New("invalid VPN URI")
+	}
+	outbound := singbox.Outbound{Type: "shadowsocks", Tag: "vpn", DomainResolver: "direct"}
+	if parsed.User != nil {
+		// SIP002: userinfo is websafe base64 of method:password, optionally
+		// suffixed with :plugin (rejected: plugins change the wire protocol).
+		if plugin, _ := parsed.User.Password(); plugin != "" {
+			return singbox.Outbound{}, errors.New("shadowsocks plugins are not supported")
+		}
+		userinfo, err := base64.RawURLEncoding.DecodeString(parsed.User.Username())
+		if err != nil {
+			// Outline pads the websafe base64 with '='; URL-safe decoding
+			// without a fixed length is impossible, so strip padding first.
+			userinfo, err = base64.URLEncoding.WithPadding(base64.NoPadding).
+				DecodeString(strings.TrimRight(parsed.User.Username(), "="))
+		}
+		if err != nil {
+			return singbox.Outbound{}, errors.New("invalid Shadowsocks userinfo")
+		}
+		method, password, ok := strings.Cut(string(userinfo), ":")
+		if !ok || method == "" || password == "" {
+			return singbox.Outbound{}, errors.New("invalid Shadowsocks credentials")
+		}
+		outbound.Method, outbound.Password = method, password
+	} else {
+		// Legacy: the whole part after ss:// is base64(method:password@host:port#name).
+		payload, err := base64.URLEncoding.WithPadding(base64.NoPadding).DecodeString(raw[5:])
+		if err != nil {
+			payload, err = base64.StdEncoding.WithPadding(base64.NoPadding).DecodeString(raw[5:])
+		}
+		if err != nil {
+			return singbox.Outbound{}, errors.New("invalid Shadowsocks URI encoding")
+		}
+		creds, _, ok := strings.Cut(strings.TrimSuffix(string(payload), "/"), "#")
+		if !ok {
+			return singbox.Outbound{}, errors.New("invalid Shadowsocks URI encoding")
+		}
+		userinfo, server, ok := strings.Cut(creds, "@")
+		if !ok {
+			return singbox.Outbound{}, errors.New("invalid Shadowsocks credentials")
+		}
+		method, password, ok := strings.Cut(userinfo, ":")
+		if !ok || method == "" || password == "" {
+			return singbox.Outbound{}, errors.New("invalid Shadowsocks credentials")
+		}
+		outbound.Method, outbound.Password = method, password
+		host, portText, err := net.SplitHostPort(server)
+		if err != nil {
+			return singbox.Outbound{}, errors.New("invalid Shadowsocks endpoint")
+		}
+		parsed = &url.URL{Host: host + ":" + portText}
+	}
+	if !allowedSSMethods[outbound.Method] {
+		return singbox.Outbound{}, errors.New("unsupported Shadowsocks method")
+	}
+	host := parsed.Hostname()
+	if !validServerHost(host) {
+		return singbox.Outbound{}, errors.New("invalid host")
+	}
+	port, err := strconv.ParseUint(parsed.Port(), 10, 16)
+	if err != nil || port == 0 {
+		return singbox.Outbound{}, errors.New("invalid port")
+	}
+	outbound.Server, outbound.ServerPort = host, uint16(port)
+	return outbound, nil
+}
+
+// parseVLESS converts a VLESS REALITY or TLS URI into a VPN outbound.
+func parseVLESS(raw string) (singbox.Outbound, error) {
 	parsed, err := url.Parse(raw)
 	if err != nil {
 		return singbox.Outbound{}, errors.New("invalid VPN URI")
