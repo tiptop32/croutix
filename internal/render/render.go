@@ -296,11 +296,14 @@ func routeRules(cfg config.Config, tunnels []config.Tunnel, socksPrefix string, 
 	// split-routing, including the DNS hijack on the TUN.
 	rules := make([]singbox.RouteRule, 0, 10)
 	if cfg.VPNProxy != 0 {
-		proxy := "vpn"
-		if !vpnOn {
-			proxy = "reject"
+		// The dedicated listener must win over split-routing, including the
+		// DNS hijack on the TUN. sing-box 1.14 has no reject outbound: the
+		// rule carries the reject action itself.
+		if vpnOn {
+			rules = append(rules, singbox.RouteRule{Inbound: []string{singbox.VPNProxyTag}, Outbound: "vpn"})
+		} else {
+			rules = append(rules, singbox.RouteRule{Inbound: []string{singbox.VPNProxyTag}, Action: "reject"})
 		}
-		rules = append(rules, singbox.RouteRule{Inbound: []string{singbox.VPNProxyTag}, Outbound: proxy})
 	}
 	for _, tunnel := range tunnels {
 		if tunnel.Xray != nil {

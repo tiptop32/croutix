@@ -594,8 +594,8 @@ func TestRenderDisabledPrimaryVPNFinalDirectAndProxyReject(t *testing.T) {
 		if rule.Outbound == "vpn" {
 			t.Fatal("disabled primary VPN kept a route rule")
 		}
-		if len(rule.Inbound) == 1 && rule.Inbound[0] == singbox.VPNProxyTag && rule.Outbound != "reject" {
-			t.Fatalf("vpn_proxy inbound routes to %q, want reject", rule.Outbound)
+		if len(rule.Inbound) == 1 && rule.Inbound[0] == singbox.VPNProxyTag && rule.Action != "reject" {
+			t.Fatalf("vpn_proxy inbound rule action = %q, want reject", rule.Action)
 		}
 	}
 	if rendered.DNS.Final != "direct" {
