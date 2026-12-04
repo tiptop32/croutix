@@ -94,6 +94,52 @@ func TestInstallPerformsSystemSetupInOrder(t *testing.T) {
 	}
 }
 
+func TestInstallGatewayOnlyAllowsForeignDefaultTunnel(t *testing.T) {
+	t.Parallel()
+
+	calls := successfulInstallCalls(t)
+	// Keep the updater until the replacement services have started.
+	geoBootout := calls[5]
+	calls = append(calls[:5], calls[7:]...)
+	calls = append(calls, geoBootout)
+	calls[1] = sysexec.ExpectedCall{
+		Call:     sysexec.Call{Name: "route", Args: []string{"-n", "get", "172.20.0.2"}},
+		Response: sysexec.Response{Output: []byte("route to: 172.20.0.2\ninterface: utun4\n")},
+	}
+	calls = append(calls[:2], append([]sysexec.ExpectedCall{{
+		Call:     sysexec.Call{Name: "ifconfig", Args: []string{"utun4"}},
+		Response: sysexec.Response{Output: []byte("utun4: flags=8051\n\tinet 172.19.0.1 --> 172.19.0.1 netmask 0xfffffffc\n")},
+	}}, calls[2:]...)...)
+	runner := &sysexec.Fake{Expect: calls}
+	operations := []fsOperation{}
+	enabled := false
+	err := launchd.Install(t.Context(), launchd.Deps{
+		Runner: runner, Sys: rootSystem(), FS: &fakeFS{operations: &operations},
+		Executable: func() (string, error) { return "/usr/local/bin/twarp", nil },
+	}, launchd.Options{
+		Paths:  installPaths(),
+		Config: config.Config{GatewayOnly: true, VPN: config.VPNConfig{Enabled: &enabled}},
+		LockState: func() (func(), error) {
+			return func() {}, nil
+		},
+		RenderConfig: func() ([]byte, error) {
+			return []byte("gateway-only config\n"), nil
+		},
+		WriteRuleSet: func(string, int, int) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("Install() with foreign default tunnel: %v", err)
+	}
+	for _, operation := range operations {
+		if operation.path == installPaths().GeoDir() || operation.kind == "stat" && strings.HasPrefix(operation.path, installPaths().GeoDir()+"/") || operation.kind == "write" && operation.path == launchd.GeoPlistPath {
+			t.Fatalf("gateway-only install prepared unused geo data: %+v", operation)
+		}
+	}
+	if err := runner.Verify(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestInstallRefusesUnsafePreconditions(t *testing.T) {
 	t.Parallel()
 

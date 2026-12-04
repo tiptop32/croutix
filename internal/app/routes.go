@@ -34,16 +34,17 @@ type RouteRule struct {
 
 // Routes summarizes how traffic is split, from the same config the renderer uses.
 type Routes struct {
+	GatewayOnly    bool
 	GatewaySocks   string
 	GatewayDomains []string
 	GatewayCIDRs   int
 	DirectSuffixes []string
 	LocalDomains   []string
 	GeoRuleSets    []string
-	// VPNProtocol is empty when no VPN URI is imported or it does not parse.
+	// VPNProtocol describes the enabled primary VPN when its URI parses.
 	VPNProtocol string
 	Tunnels     []VPNTunnel
-	// Rules are the route rules in sing-box order; unmatched traffic goes to vpn.
+	// Rules are the route rules in sing-box order, including the final fallback.
 	Rules []RouteRule
 }
 
@@ -78,19 +79,22 @@ func (s *Service) Routes(ctx context.Context) (Routes, error) {
 		return Routes{}, err
 	}
 	routes := Routes{
+		GatewayOnly:    cfg.GatewayOnly,
 		GatewaySocks:   cfg.Gateway.Socks,
 		GatewayDomains: append([]string(nil), cfg.Gateway.Domains...),
 		GatewayCIDRs:   len(prefixes),
-		LocalDomains:   append([]string(nil), cfg.Direct.LocalDomains...),
 	}
-	for _, suffix := range render.DirectSuffixes() {
-		routes.DirectSuffixes = append(routes.DirectSuffixes, "."+displayDomain(suffix))
+	if !cfg.GatewayOnly {
+		routes.LocalDomains = cfg.Direct.LocalDomains
+		for _, suffix := range render.DirectSuffixes() {
+			routes.DirectSuffixes = append(routes.DirectSuffixes, "."+displayDomain(suffix))
+		}
 	}
 	secrets, err := config.LoadSecrets(paths.SecretsFile())
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Routes{}, err
 	}
-	if secrets.VPNURI != "" {
+	if cfg.VPNEnabled() && secrets.VPNURI != "" {
 		if outbound, err := uri.Parse(secrets.VPNURI); err == nil {
 			routes.VPNProtocol = vpnProtocol(outbound)
 		}
@@ -104,7 +108,11 @@ func (s *Service) Routes(ctx context.Context) (Routes, error) {
 		}
 		routes.Rules = append(routes.Rules, describeRule(rule, len(prefixes)))
 	}
-	routes.Rules = append(routes.Rules, RouteRule{Match: "everything else", Outbound: OutboundVPN})
+	match := "everything else"
+	if cfg.GatewayOnly {
+		match = "everything else captured by twarp"
+	}
+	routes.Rules = append(routes.Rules, RouteRule{Match: match, Outbound: render.FinalOutbound(cfg)})
 	return routes, nil
 }
 
@@ -132,14 +140,17 @@ func vpnProtocol(outbound singbox.Outbound) string {
 }
 
 func describeRule(rule singbox.RouteRule, gatewayCIDRs int) RouteRule {
-	described := RouteRule{Outbound: rule.Outbound}
+	described := RouteRule{Outbound: rule.Outbound, Action: rule.Action}
 	switch {
 	case len(rule.Inbound) > 0:
 		described.Match = "inbound " + strings.Join(rule.Inbound, ", ")
 	case rule.Action == "sniff":
 		described.Action, described.Match = "sniff", "detect protocol and domain"
 	case rule.Action == "hijack-dns":
-		described.Action, described.Match = "hijack-dns", "DNS queries"
+		described.Match = "DNS queries"
+		if len(rule.IPCIDR) != 0 {
+			described.Match += " to " + strings.Join(rule.IPCIDR, ", ")
+		}
 	case len(rule.IPCIDR) > 0:
 		label := "IP CIDRs "
 		if rule.Outbound == OutboundDirect {

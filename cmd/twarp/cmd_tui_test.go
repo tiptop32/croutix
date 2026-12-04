@@ -224,6 +224,21 @@ func TestTUIDashboardShowsStatusRoutesAndTraffic(t *testing.T) {
 	}
 }
 
+func TestTUIGatewayOnlyDoesNotClaimVPNOrDirectDefault(t *testing.T) {
+	backend := dashboardBackend()
+	backend.routes = app.Routes{GatewayOnly: true, GatewayDomains: []string{"intra.example"}}
+	backend.status.GeoUpdated = time.Time{}
+	view := plainView(initModel(t, backend))
+	for _, want := range []string{"external (system route)", "not used", "SYSTEM", "outside twarp"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("gateway-only dashboard must show %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "not imported") || strings.Contains(view, "egress not checked") {
+		t.Fatalf("gateway-only must not advertise a built-in VPN:\n%s", view)
+	}
+}
+
 func TestTUISeparatesNamedVPNConnectionCountsAndImportErrors(t *testing.T) {
 	backend := dashboardBackend()
 	backend.routes.Tunnels = []app.VPNTunnel{

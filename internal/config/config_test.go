@@ -119,6 +119,8 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 		{name: "VPN proxy conflicts with Clash API", yaml: validConfig() + "vpn_proxy_port: 9090\n", wantError: "vpn_proxy_port must differ from the clash_api port"},
 		{name: "VPN proxy fractional port", yaml: validConfig() + "vpn_proxy_port: 891.5\n", wantError: "vpn_proxy_port must be an integer"},
 		{name: "VPN proxy TLS without key", yaml: validConfig() + "vpn_proxy_port: 891\nvpn_proxy_tls_cert: /etc/twarp/example.pem\n", wantError: "vpn_proxy_tls_cert and vpn_proxy_tls_key must be set together"},
+		{name: "gateway only with primary VPN", yaml: validConfig() + "gateway_only: true\n", wantError: "gateway_only requires vpn.enabled: false"},
+		{name: "gateway only with named VPN", yaml: validConfig() + "gateway_only: true\nvpn:\n  enabled: false\n  tunnels:\n    - name: second\n      domains: [vpn.example]\n", wantError: "all additional VPN tunnels"},
 	}
 
 	for _, test := range tests {
@@ -134,6 +136,31 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 				t.Fatalf("Load() error = %q, want it to contain %q", err, test.wantError)
 			}
 		})
+	}
+}
+
+func TestLoadGatewayOnlyWithoutVPN(t *testing.T) {
+	cfg, err := config.Load(writeFile(t, "twarp.yaml", 0o600, validConfig()+"gateway_only: true\nvpn:\n  enabled: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.GatewayOnly || cfg.VPNEnabled() || len(cfg.ActiveTunnels()) != 0 {
+		t.Fatalf("gateway-only traffic must not use a built-in VPN: %+v", cfg)
+	}
+}
+
+func TestGatewayOnlySOCKSNameCannotResolveToFakeIP(t *testing.T) {
+	for _, host := range []string{"intra.example", "Proxy.INTRA.EXAMPLE.", "notintra.example"} {
+		text := strings.Replace(validConfig(), "192.168.1.10:1080", host+":1080", 1) + "gateway_only: true\nvpn:\n  enabled: false\n"
+		text = strings.Replace(text, "domains: [intra.example]", "domains: [INTRA.EXAMPLE.]", 1)
+		_, err := config.Load(writeFile(t, "twarp.yaml", 0o600, text))
+		if host == "notintra.example" {
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "outside gateway.domains") {
+			t.Errorf("gateway.socks=%s: %v", host, err)
+		}
 	}
 }
 

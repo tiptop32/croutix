@@ -38,6 +38,72 @@ func TestRenderMatchesGolden(t *testing.T) {
 	assertGolden(t, filepath.Join("testdata", "golden", "config.json"), got)
 }
 
+func TestGatewayOnlyKeepsExternalVPNDefaultAndDNS(t *testing.T) {
+	out := t.TempDir()
+	cfg := testConfig()
+	off := false
+	cfg.VPN.Enabled = &off
+	cfg.GatewayOnly = true
+	cfg.VPN.ForceProviderDomains = true
+	opts := render.Options{Paths: config.Paths{Out: out}, Inbound: render.InboundTUN}
+	data, err := render.Render(cfg, config.Secrets{}, testPrefixes(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var generated singbox.Config
+	if err := json.Unmarshal(data, &generated); err != nil {
+		t.Fatal(err)
+	}
+	tun := generated.Inbounds[0]
+	if tun.DNSMode != "disabled" || !reflect.DeepEqual(tun.RouteAddressSet, []string{"gateway-ip"}) {
+		t.Fatalf("must leave native DNS alone and capture gateway CIDRs: %+v", tun)
+	}
+	for _, prefix := range tun.RouteAddress {
+		if netip.MustParsePrefix(prefix).Bits() <= 1 {
+			t.Fatalf("gateway-only must not install a default route: %s", prefix)
+		}
+	}
+	if !reflect.DeepEqual(tun.RouteExcludeAddress, []string{"192.0.2.10/32"}) {
+		t.Fatalf("SOCKS transport must stay outside TUN: %+v", tun)
+	}
+	for _, address := range tun.Address {
+		if netip.MustParsePrefix(address).Contains(netip.MustParseAddr("172.19.0.2")) {
+			t.Fatal("gateway-only overlaps external VPN DNS")
+		}
+	}
+	if len(generated.Outbounds) != 2 || generated.Route.Final != "gateway" || len(generated.Route.RuleSets) != 1 {
+		t.Fatalf("gateway-only must not retain VPN or geo routing: %+v", generated.Route)
+	}
+	if generated.DNS.Final != "local" || generated.Experimental.CacheFile == nil || !generated.Experimental.CacheFile.StoreFakeIP {
+		t.Fatalf("gateway-only must preserve external DNS and FakeIP mappings: %+v", generated.DNS)
+	}
+	fake := generated.DNS.Rules[1]
+	if fake.Server != "gateway-fakeip" || !reflect.DeepEqual(fake.QueryType, []string{"A", "AAAA"}) {
+		t.Fatalf("gateway domain addresses must enter the selective TUN: %+v", fake)
+	}
+	if err := render.WriteRuleSet(opts.Paths.RulesDir(), testPrefixes()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(out, "config.json")
+	if err := render.WriteConfig(path, data); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command(singBox(t), "check", "--config", path).CombinedOutput(); err != nil {
+		t.Fatalf("sing-box check: %v\n%s", err, output)
+	}
+}
+
+func TestGatewayOnlyRejectsUnauthenticatedPublicController(t *testing.T) {
+	cfg := testConfig()
+	off := false
+	cfg.GatewayOnly, cfg.VPN.Enabled = true, &off
+	cfg.ClashAPI = "0.0.0.0:9090"
+	_, err := render.Render(cfg, config.Secrets{}, nil, render.Options{Paths: config.Paths{Out: t.TempDir()}, Inbound: render.InboundTUN})
+	if err == nil || !strings.Contains(err.Error(), "clash_secret") {
+		t.Fatalf("public controller without authentication must be rejected: %v", err)
+	}
+}
+
 func TestRenderRejectsVPNProxyAliasingResolvedGateway(t *testing.T) {
 	out := t.TempDir()
 	createGeoPlaceholders(t, out)

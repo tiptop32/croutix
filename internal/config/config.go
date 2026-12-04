@@ -37,12 +37,13 @@ var validLogLevels = map[string]struct{}{
 
 // Config is the validated contents of twarp.yaml.
 type Config struct {
-	Gateway  GatewayConfig
-	Direct   DirectConfig
-	VPN      VPNConfig
-	ClashAPI string
-	LogLevel string
-	VPNProxy uint16
+	GatewayOnly bool
+	Gateway     GatewayConfig
+	Direct      DirectConfig
+	VPN         VPNConfig
+	ClashAPI    string
+	LogLevel    string
+	VPNProxy    uint16
 
 	VPNProxyTLSCert string
 	VPNProxyTLSKey  string
@@ -152,7 +153,8 @@ func ValidateGatewayAuth(user, password string) error {
 }
 
 type rawConfig struct {
-	Gateway struct {
+	GatewayOnly bool `yaml:"gateway_only"`
+	Gateway     struct {
 		Socks         string   `yaml:"socks"`
 		Domains       []string `yaml:"domains"`
 		DNS           string   `yaml:"dns"`
@@ -373,8 +375,29 @@ func validateConfig(raw rawConfig) (Config, error) {
 	if err := validateConfigTail(raw, tunnels, vpnProxyPort); err != nil {
 		return Config{}, err
 	}
+	if raw.GatewayOnly {
+		// Looking up the gateway through its own FakeIP resolver would replace
+		// the real SOCKS endpoint with a synthetic address on network changes.
+		if _, err := netip.ParseAddr(gatewaySocksHost); err != nil {
+			host := strings.ToLower(strings.TrimSuffix(gatewaySocksHost, "."))
+			for _, domain := range gatewayDomains {
+				if host == domain || strings.HasSuffix(host, "."+domain) {
+					return Config{}, errors.New("gateway_only requires gateway.socks to use an IP or a hostname outside gateway.domains")
+				}
+			}
+		}
+		if raw.VPN.Enabled == nil || *raw.VPN.Enabled {
+			return Config{}, errors.New("gateway_only requires vpn.enabled: false")
+		}
+		for _, tunnel := range tunnels {
+			if !tunnel.Disabled() {
+				return Config{}, errors.New("gateway_only requires all additional VPN tunnels to be disabled")
+			}
+		}
+	}
 
 	return Config{
+		GatewayOnly: raw.GatewayOnly,
 		Gateway: GatewayConfig{
 			Socks:         raw.Gateway.Socks,
 			Domains:       gatewayDomains,
@@ -567,7 +590,7 @@ func normalizeDomains(field string, domains []string) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s contains invalid domain %q: %w", field, domain, err)
 		}
-		normalized = append(normalized, strings.ToLower(ascii))
+		normalized = append(normalized, strings.ToLower(strings.TrimSuffix(ascii, ".")))
 	}
 	return normalized, nil
 }

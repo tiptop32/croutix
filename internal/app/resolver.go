@@ -20,7 +20,11 @@ func (s *Service) SyncResolvers(ctx context.Context, cfg config.Config) (string,
 	for _, tunnel := range cfg.ActiveTunnels() {
 		domains = append(domains, tunnel.Domains...)
 	}
-	result, err := resolver.Sync(s.deps.ResolverDir, domains, render.TUNDNS)
+	nameserver := render.TUNDNS
+	if cfg.GatewayOnly {
+		nameserver = render.GatewayOnlyTUNDNS
+	}
+	result, err := resolver.Sync(s.deps.ResolverDir, domains, nameserver)
 	if result.Changed {
 		s.flushDNSCache(ctx)
 	}

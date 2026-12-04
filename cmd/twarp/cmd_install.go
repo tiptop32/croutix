@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"os"
 
 	"github.com/tiptop32/twarp/internal/app"
 	"github.com/tiptop32/twarp/internal/config"
@@ -33,7 +34,7 @@ func runInstall(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 		return lifecycleError("install", stderr, err)
 	}
 	secrets, err := config.LoadSecrets(paths.SecretsFile())
-	if err != nil {
+	if err != nil && (!cfg.GatewayOnly || !errors.Is(err, os.ErrNotExist)) {
 		return lifecycleError("install", stderr, err)
 	}
 
@@ -73,7 +74,11 @@ func runInstall(args []string, stdout, stderr io.Writer, deps cliDeps) int {
 	if err != nil {
 		return lifecycleError("install", stderr, fmt.Errorf("services installed, but %w", err))
 	}
-	_, _ = fmt.Fprintln(stdout, "installed sing-box, geo and twarpd launchd services"+note)
+	services := "sing-box, geo and twarpd"
+	if cfg.GatewayOnly {
+		services = "sing-box and twarpd"
+	}
+	_, _ = fmt.Fprintln(stdout, "installed "+services+" launchd services"+note)
 	_, _ = fmt.Fprintln(stdout, "check: twarp status")
 	return 0
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -36,7 +37,26 @@ func (s *Service) Start(ctx context.Context) (string, error) {
 		return "", err
 	}
 
-	conflict, err := launchd.DetectConflict(ctx, s.deps.Runner)
+	paths, err := config.Resolve(s.deps.Sys)
+	if err != nil {
+		return "", err
+	}
+	cfg, err := config.Load(paths.ConfigFile())
+	if err != nil {
+		return "", err
+	}
+	installed, err := s.deps.FS.ReadFile(paths.OutConfig())
+	if err != nil {
+		return "", fmt.Errorf("read installed sing-box config: %w; run: twarp apply", err)
+	}
+	mode, err := installedGatewayOnly(installed)
+	if err != nil {
+		return "", fmt.Errorf("decode installed sing-box config: %w; run: twarp apply", err)
+	}
+	if mode != cfg.GatewayOnly {
+		return "", errTunnelModeChanged
+	}
+	conflict, err := launchd.DetectConflict(ctx, s.deps.Runner, cfg.GatewayOnly)
 	if err != nil {
 		return "", err
 	}
@@ -56,7 +76,7 @@ func (s *Service) Start(ctx context.Context) (string, error) {
 		if err := sysexec.Enable(ctx, s.deps.Runner, sysexec.SystemTarget()); err != nil {
 			return "", err
 		}
-		return s.startResult(ctx, "already running on "+conflict.Interface)
+		return s.startResult(ctx, cfg, "already running on "+conflict.Interface)
 	}
 	// Stop persists a disabled flag, so clear it before kickstart or
 	// bootstrap. launchd refuses to run a disabled service.
@@ -64,7 +84,11 @@ func (s *Service) Start(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if running {
-		return s.startResult(ctx, "sing-box is running but does not hold the default route yet; check: twarp status")
+		routes := "the default route"
+		if cfg.GatewayOnly {
+			routes = "gateway routes"
+		}
+		return s.startResult(ctx, cfg, "sing-box is running but does not hold "+routes+" yet; check: twarp status")
 	}
 	if state == sysexec.ServiceStopped {
 		err = sysexec.Kickstart(ctx, s.deps.Runner, sysexec.SystemTarget())
@@ -74,21 +98,33 @@ func (s *Service) Start(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return s.startResult(ctx, "started; check: twarp status")
+	return s.startResult(ctx, cfg, "started; check: twarp status")
+}
+
+var errTunnelModeChanged = errors.New("installed sing-box tunnel mode differs from twarp.yaml; run: sudo twarp install")
+
+func installedGatewayOnly(data []byte) (bool, error) {
+	var doc struct {
+		Inbounds []struct {
+			Type    string   `json:"type"`
+			Address []string `json:"address"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return false, err
+	}
+	for _, inbound := range doc.Inbounds {
+		if inbound.Type == "tun" {
+			return slices.Contains(inbound.Address, render.GatewayOnlyTUNAddress), nil
+		}
+	}
+	return false, errors.New("no installed TUN inbound")
 }
 
 // startResult points the gateway domains at the running tunnel's DNS.
-func (s *Service) startResult(ctx context.Context, summary string) (string, error) {
+func (s *Service) startResult(ctx context.Context, cfg config.Config, summary string) (string, error) {
 	if s.deps.ResolverDir == "" {
 		return summary, nil
-	}
-	paths, err := config.Resolve(s.deps.Sys)
-	if err != nil {
-		return "", fmt.Errorf("%s, but %w", summary, err)
-	}
-	cfg, err := config.Load(paths.ConfigFile())
-	if err != nil {
-		return "", fmt.Errorf("%s, but %w", summary, err)
 	}
 	note, err := s.SyncResolvers(ctx, cfg)
 	if err != nil {
@@ -152,7 +188,7 @@ func (s *Service) renderInputs(ctx context.Context) (config.Paths, config.Config
 		return config.Paths{}, config.Config{}, nil, nil, err
 	}
 	secrets, err := config.LoadSecrets(paths.SecretsFile())
-	if err != nil {
+	if err != nil && (!cfg.GatewayOnly || !errors.Is(err, os.ErrNotExist)) {
 		return config.Paths{}, config.Config{}, nil, nil, err
 	}
 	prefixes, err := state.ReadPrefixes(paths.GatewayIPsFile(), paths.LockFile())
@@ -210,6 +246,21 @@ func (s *Service) Apply(ctx context.Context) (string, error) {
 	if configReadErr != nil && !errors.Is(configReadErr, os.ErrNotExist) {
 		release()
 		return "", s.failApply(fmt.Errorf("read installed sing-box config: %w", configReadErr))
+	}
+	// Only install changes the geo launchd job. Its plist distinguishes an
+	// installed selective tunnel from a full tunnel even during config repair.
+	mode, modeErr := installedGatewayOnly(previousConfig)
+	if modeErr != nil {
+		_, statErr := s.deps.FS.Stat(launchd.GeoPlistPath)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			release()
+			return "", s.failApply(fmt.Errorf("inspect installed geo service: %w", statErr))
+		}
+		mode = errors.Is(statErr, os.ErrNotExist)
+	}
+	if mode != cfg.GatewayOnly {
+		release()
+		return "", s.failApply(errTunnelModeChanged)
 	}
 	// Gateway refresh must not depend on an optional user process. The
 	// encrypted local hop fails closed even if another job owns its port.

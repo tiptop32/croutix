@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -149,14 +151,17 @@ func parseVLESS(raw string) (singbox.Outbound, error) {
 	}
 	security := query.Get("security")
 	transport := query.Get("type")
-	if security != "reality" && (security != "tls" || transport != "xhttp") {
-		return singbox.Outbound{}, errors.New("security must be reality or tls/xhttp")
-	}
-	if transport != "" && transport != "tcp" && transport != "xhttp" {
-		return singbox.Outbound{}, errors.New("transport type must be tcp or xhttp")
-	}
-	if security == "reality" && transport == "xhttp" {
-		return singbox.Outbound{}, errors.New("REALITY requires tcp transport")
+	switch security {
+	case "reality":
+		if transport != "" && transport != "tcp" {
+			return singbox.Outbound{}, errors.New("REALITY requires tcp transport")
+		}
+	case "tls":
+		if transport != "ws" && transport != "xhttp" {
+			return singbox.Outbound{}, errors.New("TLS requires ws or xhttp transport")
+		}
+	default:
+		return singbox.Outbound{}, errors.New("security must be reality or tls")
 	}
 	if encryption := query.Get("encryption"); encryption != "" && encryption != "none" {
 		return singbox.Outbound{}, errors.New("encryption must be none")
@@ -165,8 +170,8 @@ func parseVLESS(raw string) (singbox.Outbound, error) {
 	if flow != "" && flow != "xtls-rprx-vision" {
 		return singbox.Outbound{}, errors.New("flow must be xtls-rprx-vision or empty")
 	}
-	if transport == "xhttp" && flow != "" {
-		return singbox.Outbound{}, errors.New("xhttp requires empty flow")
+	if (transport == "xhttp" || transport == "ws") && flow != "" {
+		return singbox.Outbound{}, fmt.Errorf("%s requires empty flow", transport)
 	}
 	publicKey := query.Get("pbk")
 	shortID := query.Get("sid")
@@ -188,21 +193,36 @@ func parseVLESS(raw string) (singbox.Outbound, error) {
 
 	// Keep the remote SNI even when Xray dials the loopback bridge.
 	serverName := query.Get("sni")
+	if transport == "ws" && serverName == "" {
+		serverName = host
+	}
 	if serverName == "" {
 		return singbox.Outbound{}, errors.New("sni is required")
 	}
 	fingerprint := query.Get("fp")
-	if fingerprint == "" {
+	if fingerprint == "" && transport != "ws" {
 		fingerprint = defaultFingerprint
 	}
 
-	tls := &singbox.OutboundTLS{Enabled: true, ServerName: serverName,
-		UTLS: &singbox.UTLS{Enabled: true, Fingerprint: fingerprint}}
+	tls := &singbox.OutboundTLS{Enabled: true, ServerName: serverName}
+	if fingerprint != "" {
+		tls.UTLS = &singbox.UTLS{Enabled: true, Fingerprint: fingerprint}
+	}
 	if security == "reality" {
 		tls.Reality = &singbox.Reality{Enabled: true, PublicKey: publicKey, ShortID: shortID}
 	}
 
 	outbound := singbox.Outbound{Type: "vless", Tag: "vpn", Server: host, ServerPort: uint16(port), UUID: uuid, Flow: flow, TLS: tls, DomainResolver: "direct"}
+	if transport == "ws" {
+		ws, err := parseWebSocket(query)
+		if err != nil {
+			return singbox.Outbound{}, err
+		}
+		outbound.WebSocket = ws
+		// WebSocket uses the HTTP/1.1 Upgrade handshake, including with uTLS.
+		tls.ALPN = []string{"http/1.1"}
+		return outbound, nil
+	}
 	if transport == "xhttp" {
 		outbound.Network = transport
 		outbound.XHTTP = &singbox.XHTTP{Host: query.Get("host"), Path: query.Get("path"), Mode: query.Get("mode")}
@@ -228,6 +248,35 @@ func parseVLESS(raw string) (singbox.Outbound, error) {
 		return singbox.Outbound{}, errors.New("xhttp parameters require xhttp transport")
 	}
 	return outbound, nil
+}
+
+func parseWebSocket(query url.Values) (*singbox.WebSocket, error) {
+	if query.Has("extra") || query.Has("mode") {
+		return nil, errors.New("xhttp parameters are not supported with WebSocket")
+	}
+	for _, key := range []string{"insecure", "allowInsecure"} {
+		switch strings.ToLower(query.Get(key)) {
+		case "", "0", "false":
+		default:
+			return nil, errors.New("WebSocket requires TLS certificate verification")
+		}
+	}
+	if alpn := query.Get("alpn"); alpn != "" && !slices.Contains(strings.Split(alpn, ","), "http/1.1") {
+		return nil, errors.New("WebSocket requires HTTP/1.1")
+	}
+	ws := &singbox.WebSocket{Type: "ws", Path: query.Get("path")}
+	// sing-box assigns this to URL.Path, not RawQuery.
+	if strings.Contains(ws.Path, "?") {
+		return nil, errors.New("query parameters in WebSocket paths are not supported")
+	}
+	if host := query.Get("host"); host != "" {
+		authority, err := url.Parse("//" + host)
+		if err != nil || authority.Host != host || !validServerHost(authority.Hostname()) {
+			return nil, errors.New("invalid WebSocket Host")
+		}
+		ws.Headers = map[string]string{"Host": host}
+	}
+	return ws, nil
 }
 
 func validServerHost(host string) bool {

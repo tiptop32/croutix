@@ -688,6 +688,8 @@ func (m tuiModel) viewStatusGrid() string {
 	switch {
 	case m.routesErr != nil:
 		vpn = dot(app.LevelWarn) + " unknown"
+	case m.routes.GatewayOnly:
+		vpn = styleDim.Render("external (system route)")
 	case m.routes.VPNProtocol != "" && m.egress != nil:
 		vpn = dot(m.egress.check.Level) + " " + m.routes.VPNProtocol
 	case m.routes.VPNProtocol != "":
@@ -696,6 +698,9 @@ func (m tuiModel) viewStatusGrid() string {
 	geo := dot(app.LevelFail) + " missing"
 	if level, _ := m.checkLevel("geo"); !status.GeoUpdated.IsZero() {
 		geo = dot(level) + " updated " + ago(time.Since(status.GeoUpdated))
+	}
+	if m.routes.GatewayOnly {
+		geo = styleDim.Render("not used")
 	}
 	version := "—"
 	if status.SingBoxVersion != "" {
@@ -738,6 +743,12 @@ func (m tuiModel) viewRoutesSummary() string {
 		{"DIRECT", direct, strings.Join(routes.GeoRuleSets, ", ")},
 		{"VPN", vpn, "default"},
 	}
+	if routes.GatewayOnly {
+		rows = [][]string{
+			{"GATEWAY", plural(len(routes.GatewayDomains), "domain"), plural(routes.GatewayCIDRs, "CIDR")},
+			{"SYSTEM", "external VPN / network", "default; outside twarp"},
+		}
+	}
 	for index, tunnel := range routes.Tunnels {
 		state := tunnel.Protocol
 		if tunnel.Problem != "" {
@@ -777,6 +788,9 @@ func (m tuiModel) viewTraffic() string {
 		{app.OutboundGateway, gatewayAddress(m.status), gatewayState, conns(app.OutboundGateway)},
 		{app.OutboundDirect, styleDim.Render("no probe"), "", conns(app.OutboundDirect)},
 		{app.OutboundVPN, vpnTarget, vpnState, conns(app.OutboundVPN)},
+	}
+	if m.routes.GatewayOnly {
+		rows = rows[:2]
 	}
 	lines = append(lines, formatTable(nil, rows)...)
 	for index, tunnel := range m.routes.Tunnels {

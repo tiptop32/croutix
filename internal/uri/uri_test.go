@@ -99,12 +99,12 @@ func TestParseRejectsInvalidURIs(t *testing.T) {
 		{
 			name:      "non-REALITY security",
 			query:     url.Values{"security": {"tls"}, "flow": {"xtls-rprx-vision"}},
-			wantError: "security must be reality",
+			wantError: "TLS requires ws or xhttp",
 		},
 		{
-			name:      "WebSocket transport",
+			name:      "WebSocket with REALITY",
 			query:     url.Values{"security": {"reality"}, "type": {"ws"}, "flow": {"xtls-rprx-vision"}},
-			wantError: "transport type must be tcp",
+			wantError: "REALITY requires tcp",
 		},
 		{
 			name:      "missing public key",
@@ -214,6 +214,40 @@ func TestParseRejectsInvalidURIs(t *testing.T) {
 				t.Fatalf("Parse() error = %q, want it to contain %q", err, test.wantError)
 			}
 		})
+	}
+}
+
+func TestWebSocketTLS(t *testing.T) {
+	t.Parallel()
+	query := url.Values{
+		"type": {"ws"}, "security": {"tls"}, "sni": {"tls.example"}, "fp": {"chrome"},
+		"host": {"edge.example:8443"}, "path": {"/socket/a+b"}, "allowInsecure": {"0"},
+	}
+	base := "vless://" + randomUUID(t) + "@192.0.2.1:443?"
+	outbound, err := uri.Parse(base + query.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, tls := outbound.WebSocket, outbound.TLS
+	if ws == nil || ws.Type != "ws" || ws.Headers["Host"] != "edge.example:8443" || ws.Path != "/socket/a+b" ||
+		tls == nil || !tls.Enabled || tls.ServerName != "tls.example" || tls.UTLS == nil || tls.UTLS.Fingerprint != "chrome" {
+		t.Fatal("lost WebSocket routing or TLS identity")
+	}
+	for key, value := range map[string]string{"host": "edge.example\n", "path": "/socket?token=value"} {
+		invalid := query.Clone()
+		invalid.Set(key, value)
+		if _, err := uri.Parse(base + invalid.Encode()); err == nil {
+			t.Errorf("accepted invalid WebSocket %s", key)
+		}
+	}
+	query.Set("host", "[2001:db8::1]:8443")
+	if _, err := uri.Parse(base + query.Encode()); err != nil {
+		t.Fatalf("IPv6 WebSocket authority: %v", err)
+	}
+	for _, suffix := range []string{"&insecure=1", "&flow=xtls-rprx-vision", "&mode=auto", "&alpn=h2"} {
+		if _, err := uri.Parse(base + query.Encode() + suffix); err == nil {
+			t.Errorf("accepted incompatible WebSocket option %s", suffix)
+		}
 	}
 }
 

@@ -20,16 +20,20 @@ type Log struct {
 
 // Inbound describes a sing-box listener.
 type Inbound struct {
-	Type            string      `json:"type"`
-	Tag             string      `json:"tag"`
-	Address         []string    `json:"address,omitempty"`
-	AutoRoute       bool        `json:"auto_route,omitempty"`
-	Listen          string      `json:"listen,omitempty"`
-	ListenPort      uint16      `json:"listen_port,omitempty"`
-	TLS             *InboundTLS `json:"tls,omitempty"`
-	Network         string      `json:"network,omitempty"`
-	OverrideAddress string      `json:"override_address,omitempty"`
-	OverridePort    uint16      `json:"override_port,omitempty"`
+	Type                string      `json:"type"`
+	Tag                 string      `json:"tag"`
+	Address             []string    `json:"address,omitempty"`
+	AutoRoute           bool        `json:"auto_route,omitempty"`
+	DNSMode             string      `json:"dns_mode,omitempty"`
+	RouteAddress        []string    `json:"route_address,omitempty"`
+	RouteAddressSet     []string    `json:"route_address_set,omitempty"`
+	RouteExcludeAddress []string    `json:"route_exclude_address,omitempty"`
+	Listen              string      `json:"listen,omitempty"`
+	ListenPort          uint16      `json:"listen_port,omitempty"`
+	TLS                 *InboundTLS `json:"tls,omitempty"`
+	Network             string      `json:"network,omitempty"`
+	OverrideAddress     string      `json:"override_address,omitempty"`
+	OverridePort        uint16      `json:"override_port,omitempty"`
 }
 
 // InboundTLS configures the HTTPS proxy's server certificate.
@@ -55,6 +59,14 @@ type Outbound struct {
 	DomainResolver string       `json:"domain_resolver,omitempty"`
 	Network        string       `json:"network,omitempty"`
 	XHTTP          *XHTTP       `json:"xhttp,omitempty"`
+	WebSocket      *WebSocket   `json:"transport,omitempty"`
+}
+
+// WebSocket is the native sing-box WebSocket transport, not a network selector.
+type WebSocket struct {
+	Type    string            `json:"type"`
+	Path    string            `json:"path,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 // XHTTP describes the VLESS XHTTP transport used by Xray profiles.
@@ -104,6 +116,8 @@ type DNSServer struct {
 	ServerPort uint16 `json:"server_port,omitempty"`
 	Path       string `json:"path,omitempty"`
 	Detour     string `json:"detour,omitempty"`
+	Inet4Range string `json:"inet4_range,omitempty"`
+	Inet6Range string `json:"inet6_range,omitempty"`
 }
 
 // DNSRule selects a DNS server for matching domains or rule-sets.
@@ -111,7 +125,10 @@ type DNSRule struct {
 	DomainSuffix     []string `json:"domain_suffix,omitempty"`
 	ProcessPathRegex []string `json:"process_path_regex,omitempty"`
 	RuleSet          []string `json:"rule_set,omitempty"`
-	Server           string   `json:"server"`
+	QueryType        []string `json:"query_type,omitempty"`
+	Server           string   `json:"server,omitempty"`
+	Action           string   `json:"action,omitempty"`
+	RCode            string   `json:"rcode,omitempty"`
 }
 
 // Route configures sing-box traffic routing.
@@ -127,6 +144,7 @@ type Route struct {
 type RouteRule struct {
 	Action           string   `json:"action,omitempty"`
 	Protocol         string   `json:"protocol,omitempty"`
+	Port             []uint16 `json:"port,omitempty"`
 	IPCIDR           []string `json:"ip_cidr,omitempty"`
 	DomainSuffix     []string `json:"domain_suffix,omitempty"`
 	ProcessPathRegex []string `json:"process_path_regex,omitempty"`
@@ -159,7 +177,15 @@ type SourceRuleSetRule struct {
 
 // Experimental contains optional sing-box integrations.
 type Experimental struct {
-	ClashAPI ClashAPI `json:"clash_api"`
+	ClashAPI  ClashAPI   `json:"clash_api"`
+	CacheFile *CacheFile `json:"cache_file,omitempty"`
+}
+
+// CacheFile retains FakeIP mappings across sing-box restarts.
+type CacheFile struct {
+	Enabled     bool   `json:"enabled"`
+	Path        string `json:"path"`
+	StoreFakeIP bool   `json:"store_fakeip"`
 }
 
 // ClashAPI configures the sing-box Clash-compatible controller.

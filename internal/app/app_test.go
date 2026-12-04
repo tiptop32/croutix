@@ -81,6 +81,30 @@ func TestRoutesFollowRenderedRuleOrder(t *testing.T) {
 	}
 }
 
+func TestGatewayOnlyRoutesDoNotClaimExternalTraffic(t *testing.T) {
+	service, base := newTestService(t, 501)
+	path := filepath.Join(base, "home", "twarp.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, []byte("gateway_only: true\nvpn:\n  enabled: false\n")...)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	routes, err := service.Routes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !routes.GatewayOnly || len(routes.DirectSuffixes) != 0 || len(routes.GeoRuleSets) != 0 || routes.VPNProtocol != "" {
+		t.Fatalf("external routing must not appear as twarp direct/VPN routing: %+v", routes)
+	}
+	last := routes.Rules[len(routes.Rules)-1]
+	if last.Outbound != OutboundGateway || last.Match != "everything else captured by twarp" {
+		t.Fatalf("gateway-only fallback must describe captured traffic only: %+v", last)
+	}
+}
+
 func TestRoutesDescribeNamedVPNErrorsAndPriority(t *testing.T) {
 	service, base := newTestService(t, 501)
 	home := filepath.Join(base, "home")

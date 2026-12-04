@@ -30,6 +30,17 @@ const (
 // server for gateway domains.
 const TUNDNS = "172.19.0.2"
 
+// GatewayOnlyTUNDNS avoids the subnet used by external VPN clients.
+const GatewayOnlyTUNDNS = "172.20.0.2"
+
+// GatewayOnlyTUNAddress identifies the selective tunnel in installed configs.
+const GatewayOnlyTUNAddress = "172.20.0.1/30"
+
+const (
+	gatewayFakeIPv4 = "100.127.0.0/16"
+	gatewayFakeIPv6 = "fdfe:dcba:9877:1::/64"
+)
+
 var directSuffixes = []string{"ru", "su", "xn--p1ai"}
 
 // DirectSuffixes returns the ASCII domain suffixes routed direct.
@@ -57,10 +68,22 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 	if _, err := RenderRuleSet(prefixes); err != nil {
 		return nil, err
 	}
+	if cfg.GatewayOnly && secrets.ClashSecret == "" {
+		host, _, err := net.SplitHostPort(cfg.ClashAPI)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			return nil, errors.New("gateway_only requires a clash_secret for a non-loopback clash_api")
+		}
+	}
 	tunnels := cfg.ActiveTunnels()
-	ruleSets, err := routeRuleSets(opts.Paths, cfg.VPN.ForceProviderDomains)
-	if err != nil {
-		return nil, err
+	var ruleSets []singbox.RuleSet
+	if cfg.GatewayOnly {
+		ruleSets = []singbox.RuleSet{{Type: "local", Tag: "gateway-ip", Format: "source", Path: RuleSetPath(opts.Paths.RulesDir())}}
+	} else {
+		var err error
+		ruleSets, err = routeRuleSets(opts.Paths, cfg.VPN.ForceProviderDomains)
+		if err != nil {
+			return nil, err
+		}
 	}
 	inbound, err := renderInbound(opts)
 	if err != nil {
@@ -71,6 +94,13 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 		return nil, err
 	}
 	host, port, socksPrefix := socks.Addr().String(), socks.Port(), hostPrefix(socks.Addr())
+	if cfg.GatewayOnly && opts.Inbound == InboundTUN {
+		inbound.Address = []string{GatewayOnlyTUNAddress, "fdfe:dcba:9877::1/126"}
+		inbound.DNSMode = "disabled"
+		inbound.RouteAddress = []string{GatewayOnlyTUNDNS + "/32", gatewayFakeIPv4, gatewayFakeIPv6}
+		inbound.RouteAddressSet = []string{"gateway-ip"}
+		inbound.RouteExcludeAddress = []string{socksPrefix}
+	}
 
 	outbounds := []singbox.Outbound{
 		{Type: "direct", Tag: "direct"},
@@ -119,6 +149,9 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 		}
 		outbound.Tag = tunnel.Tag()
 		if tunnel.Xray != nil {
+			if outbound.WebSocket != nil {
+				return nil, fmt.Errorf("VPN tunnel %q: remove xray to use native WebSocket transport", tunnel.Name)
+			}
 			if outbound.Type != "vless" {
 				return nil, fmt.Errorf("VPN tunnel %q: xray supports only VLESS profiles", tunnel.Name)
 			}
@@ -165,15 +198,14 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 		inbounds = append(inbounds, proxy)
 	}
 
-	final := "vpn"
-	if !vpnOn {
-		final = "direct"
-	}
 	// The remote resolver exists only with the primary VPN; a disabled vpn
 	// must not leave a dangling dns.final reference.
 	dnsFinal := "remote"
 	if !vpnOn {
 		dnsFinal = "direct"
+		if cfg.GatewayOnly {
+			dnsFinal = "local"
+		}
 	}
 	generated := singbox.Config{
 		Log:       singbox.Log{Level: cfg.LogLevel},
@@ -190,7 +222,7 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 		Route: singbox.Route{
 			Rules:                 routeRules(cfg, tunnels, socksPrefix, vpnOn),
 			RuleSets:              ruleSets,
-			Final:                 final,
+			Final:                 FinalOutbound(cfg),
 			AutoDetectInterface:   true,
 			DefaultDomainResolver: "direct",
 		},
@@ -198,6 +230,14 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 			ExternalController: cfg.ClashAPI,
 			Secret:             secrets.ClashSecret,
 		}},
+	}
+	if cfg.GatewayOnly {
+		generated.DNS.Servers = append(generated.DNS.Servers, singbox.DNSServer{
+			Type: "fakeip", Tag: "gateway-fakeip", Inet4Range: gatewayFakeIPv4, Inet6Range: gatewayFakeIPv6,
+		})
+		generated.Experimental.CacheFile = &singbox.CacheFile{
+			Enabled: true, Path: filepath.Join(opts.Paths.Out, "gateway-fakeip.db"), StoreFakeIP: true,
+		}
 	}
 
 	data, err := json.MarshalIndent(generated, "", "  ")
@@ -230,6 +270,13 @@ func vpnDNS(raw, tag, detour string, includePort bool) (singbox.DNSServer, error
 // unmatched falls through to the remote resolver over the vpn. A disabled
 // vpn keeps its rules away: unmatched domains resolve direct.
 func dnsRules(cfg config.Config, tunnels []config.Tunnel, vpnOn bool) []singbox.DNSRule {
+	if cfg.GatewayOnly {
+		return []singbox.DNSRule{
+			{DomainSuffix: cfg.Gateway.Domains, QueryType: []string{"HTTPS", "SVCB"}, Action: "predefined", RCode: "NOERROR"},
+			{DomainSuffix: cfg.Gateway.Domains, QueryType: []string{"A", "AAAA"}, Server: "gateway-fakeip"},
+			{DomainSuffix: cfg.Gateway.Domains, Server: "gateway"},
+		}
+	}
 	rules := []singbox.DNSRule{{DomainSuffix: cfg.Gateway.Domains, Server: "gateway"}}
 	if vpnOn {
 		if len(tunnels) == 0 && cfg.VPN.ForceProviderDomains {
@@ -277,9 +324,20 @@ func LoopbackListeners(cfg config.Config) []singbox.LoopbackListener {
 	return listeners
 }
 
+// FinalOutbound is the fallback for traffic actually captured by twarp.
+func FinalOutbound(cfg config.Config) string {
+	if cfg.GatewayOnly {
+		return "gateway"
+	}
+	if cfg.VPNEnabled() {
+		return "vpn"
+	}
+	return "direct"
+}
+
 // RouteRules returns the route rules Render writes, in order, so front ends can
-// show the routing that sing-box actually runs. The final outbound is vpn, or
-// direct when the primary VPN is disabled.
+// show the routing that sing-box actually runs. Gateway-only captures only the
+// gateway destinations; other traffic stays outside sing-box.
 func RouteRules(cfg config.Config, gatewaySocks netip.AddrPort) ([]singbox.RouteRule, error) {
 	socks, err := gatewayEndpoint(cfg, gatewaySocks)
 	if err != nil {
@@ -310,14 +368,22 @@ func routeRules(cfg config.Config, tunnels []config.Tunnel, socksPrefix string, 
 			rules = append(rules, singbox.RouteRule{Inbound: []string{xray.BridgeTag(tunnel)}, Outbound: "direct"})
 		}
 	}
+	dns := singbox.RouteRule{Protocol: "dns", Action: "hijack-dns"}
+	if cfg.GatewayOnly {
+		dns.IPCIDR = []string{GatewayOnlyTUNDNS + "/32"}
+		dns.Port = []uint16{53}
+	}
 	rules = append(rules,
 		singbox.RouteRule{Action: "sniff"},
-		singbox.RouteRule{Protocol: "dns", Action: "hijack-dns"},
+		dns,
 		singbox.RouteRule{IPCIDR: []string{socksPrefix}, Outbound: "direct"},
 		singbox.RouteRule{DomainSuffix: cfg.Gateway.Domains, Outbound: "gateway"},
 		singbox.RouteRule{RuleSet: []string{"gateway-ip"}, Outbound: "gateway"},
-		singbox.RouteRule{IPIsPrivate: true, Outbound: "direct"},
 	)
+	if cfg.GatewayOnly {
+		return rules
+	}
+	rules = append(rules, singbox.RouteRule{IPIsPrivate: true, Outbound: "direct"})
 	local := singbox.RouteRule{DomainSuffix: cfg.Direct.LocalDomains, Outbound: "direct"}
 	if len(tunnels) != 0 && len(cfg.Direct.LocalDomains) != 0 {
 		rules = append(rules, local)

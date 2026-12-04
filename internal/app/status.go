@@ -115,7 +115,9 @@ func (s *Service) Status(ctx context.Context, options StatusOptions) Status {
 	secrets, err := config.LoadSecrets(paths.SecretsFile())
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		status.add(LevelFail, "secrets", "run twarp import < key.txt")
+		if !cfg.GatewayOnly {
+			status.add(LevelFail, "secrets", "run twarp import < key.txt")
+		}
 	case err != nil:
 		status.add(LevelFail, "secrets", err.Error())
 	}
@@ -124,10 +126,12 @@ func (s *Service) Status(ctx context.Context, options StatusOptions) Status {
 	live := s.liveGateway(ctx, paths)
 	s.checkGateway(ctx, &status, cfg, live, gatewayCredentials(secrets), options.Network)
 	checkLive(&status, live)
-	s.checkTunnel(ctx, &status)
+	s.checkTunnel(ctx, &status, cfg)
 	checkGatewayCIDRs(&status, paths)
-	checkGeo(&status, paths.GeoDir(), s.now(), cfg.VPN.ForceProviderDomains)
-	if options.Network {
+	if !cfg.GatewayOnly {
+		checkGeo(&status, paths.GeoDir(), s.now(), cfg.VPN.ForceProviderDomains)
+	}
+	if options.Network && cfg.VPNEnabled() {
 		if secrets.VPNURI == "" {
 			status.add(LevelFail, "egress", "no vpn URI: run twarp import < key.txt")
 		} else {
@@ -334,17 +338,21 @@ func (s *Service) checkGateway(ctx context.Context, status *Status, cfg config.C
 	}
 }
 
-func (s *Service) checkTunnel(ctx context.Context, status *Status) {
+func (s *Service) checkTunnel(ctx context.Context, status *Status, cfg config.Config) {
 	if s.deps.Runner == nil {
 		status.add(LevelFail, "tunnel", "system command runner is unavailable")
 		return
 	}
-	conflict, err := launchd.DetectConflict(ctx, s.deps.Runner)
+	conflict, err := launchd.DetectConflict(ctx, s.deps.Runner, cfg.GatewayOnly)
 	if err != nil {
 		status.add(LevelFail, "tunnel", err.Error())
 		return
 	}
 	status.TunnelInterface, status.TunnelAddr = conflict.Interface, conflict.Addr
+	routes := "the default route"
+	if cfg.GatewayOnly {
+		routes = "gateway routes"
+	}
 	switch {
 	case conflict.OwnTUN:
 		// A stale own utun can outlive the service after `twarp stop`
@@ -356,14 +364,18 @@ func (s *Service) checkTunnel(ctx context.Context, status *Status) {
 			return
 		}
 		if state != sysexec.ServiceRunning {
-			status.add(LevelFail, "tunnel", fmt.Sprintf("stale route: %s %s holds the default route, but the sing-box service is not running; run: twarp up", conflict.Interface, conflict.Addr))
+			status.add(LevelFail, "tunnel", fmt.Sprintf("stale route: %s %s holds %s, but the sing-box service is not running; run: twarp up", conflict.Interface, conflict.Addr, routes))
 			return
 		}
 		status.TunnelActive = true
-		status.add(LevelOK, "tunnel", fmt.Sprintf("%s %s holds the default route", conflict.Interface, conflict.Addr))
+		status.add(LevelOK, "tunnel", fmt.Sprintf("%s %s holds %s", conflict.Interface, conflict.Addr, routes))
 	case conflict.Hint != "":
 		status.add(LevelFail, "tunnel", fmt.Sprintf("%s %s: %s", conflict.Interface, conflict.Addr, conflict.Hint))
 	default:
+		if cfg.GatewayOnly {
+			status.add(LevelWarn, "tunnel", fmt.Sprintf("gateway DNS route via %s: twarp gateway routes are not active", conflict.Interface))
+			return
+		}
 		status.add(LevelWarn, "tunnel", fmt.Sprintf("default route via %s: twarp tunnel is not active", conflict.Interface))
 	}
 }

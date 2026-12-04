@@ -159,6 +159,33 @@ func TestRunApplyKeepsDisabledServiceStopped(t *testing.T) {
 	}
 }
 
+func TestApplyDoesNotReplaceSelectiveTunnelWithDefaultRoute(t *testing.T) {
+	fixture := newCLIRenderFixture(t, 0)
+	configPath := filepath.Join(fixture.out, "config.json")
+	const selective = `{"inbounds":[{"type":"tun","address":["172.20.0.1/30"]}]}`
+	if err := os.WriteFile(configPath, []byte(selective), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner := &sysexec.Fake{}
+	fixture.deps.Runner, fixture.deps.FS = runner, &cliFakeFS{}
+	_, stderr, code := runCLIForTest([]string{"apply"}, fixture.deps)
+	if code == 0 || !strings.Contains(stderr, "sudo twarp install") || len(runner.Calls) != 0 {
+		t.Fatalf("unexpected mode change: exit=%d, stderr=%q, calls=%v", code, stderr, runner.Calls)
+	}
+	if got, err := os.ReadFile(configPath); err != nil || string(got) != selective {
+		t.Fatal("apply replaced the selective tunnel")
+	}
+	// Losing the renderer output must not turn a selective installation into
+	// a full tunnel: only the full installation has a scheduled geo job.
+	if err := os.Remove(configPath); err != nil {
+		t.Fatal(err)
+	}
+	fixture.deps.FS = &cliFakeFS{stats: map[string]error{launchd.GeoPlistPath: os.ErrNotExist}}
+	if _, stderr, code := runCLIForTest([]string{"apply"}, fixture.deps); code == 0 || !strings.Contains(stderr, "sudo twarp install") || len(runner.Calls) != 0 {
+		t.Fatalf("missing config bypassed the mode check: exit=%d, stderr=%q", code, stderr)
+	}
+}
+
 func TestRunApplyRejectsUninstalledService(t *testing.T) {
 	fixture := newCLIRenderFixture(t, 0)
 	configPath := filepath.Join(fixture.out, "config.json")

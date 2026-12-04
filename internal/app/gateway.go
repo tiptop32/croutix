@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"time"
 
 	"github.com/tiptop32/twarp/internal/config"
+	"github.com/tiptop32/twarp/internal/ipc"
 	"github.com/tiptop32/twarp/internal/render"
 	"github.com/tiptop32/twarp/internal/state"
 )
@@ -38,6 +40,7 @@ type Gateway struct {
 	actor         string
 	allowedRanges []netip.Prefix
 	rulesDir      string
+	refreshRoutes func(context.Context) error
 }
 
 // NewGateway wraps an existing store. Service.Gateway builds one from config.
@@ -68,12 +71,11 @@ func (s *Service) Gateway() (*Gateway, error) {
 
 	var running func() bool
 	secrets, err := config.LoadSecrets(paths.SecretsFile())
-	if err == nil {
-		if s.deps.Clash != nil {
-			running = s.deps.Clash(cfg, secrets)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	}
+	if s.deps.Clash != nil && (err == nil || cfg.GatewayOnly) {
+		running = s.deps.Clash(cfg, secrets)
 	}
 	store := state.New(state.Options{
 		File:          paths.GatewayIPsFile(),
@@ -84,7 +86,23 @@ func (s *Service) Gateway() (*Gateway, error) {
 		OnChange:      render.OnChangeWriter(paths.RulesDir()),
 		Running:       running,
 	})
-	return NewGateway(store, s.actor, cfg.Gateway.AllowedRanges, paths.RulesDir()), nil
+	gateway := NewGateway(store, s.actor, cfg.Gateway.AllowedRanges, paths.RulesDir())
+	if cfg.GatewayOnly {
+		gateway.refreshRoutes = func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, time.Minute)
+			defer cancel()
+			actor := ipc.ActorCLI
+			if s.actor == ActorTUI {
+				actor = ipc.ActorTUI
+			}
+			_, err := ipc.Call(ctx, ipc.SocketPath(s.deps.Sys.Getenv), ipc.Request{Op: ipc.OpApply, Actor: actor})
+			if err != nil {
+				return fmt.Errorf("state saved but gateway routes were not refreshed: %w; run: twarp apply", err)
+			}
+			return nil
+		}
+	}
+	return gateway, nil
 }
 
 // ListGatewayCIDRs loads the current config and lists the gateway CIDRs. Like
@@ -130,12 +148,20 @@ func (g *Gateway) ListGatewayCIDRs(context.Context) ([]GatewayEntry, error) {
 // AddGatewayCIDR validates and adds a CIDR. Before install the change is
 // only saved; check Installed to tell the user.
 func (g *Gateway) AddGatewayCIDR(ctx context.Context, request AddGatewayRequest) (AddResult, error) {
-	return g.store.Add(ctx, g.actor, request.CIDR, request.Comment, request.Force)
+	result, err := g.store.Add(ctx, g.actor, request.CIDR, request.Comment, request.Force)
+	if err == nil && result.Status == state.AddStatusAdded && g.refreshRoutes != nil && g.Installed() {
+		err = g.refreshRoutes(ctx)
+	}
+	return result, err
 }
 
 // RemoveGatewayCIDR removes the exact normalized CIDR if present.
 func (g *Gateway) RemoveGatewayCIDR(ctx context.Context, cidr string) (RemoveResult, error) {
-	return g.store.Remove(ctx, g.actor, cidr)
+	result, err := g.store.Remove(ctx, g.actor, cidr)
+	if err == nil && result.Status == state.RemoveStatusRemoved && g.refreshRoutes != nil && g.Installed() {
+		err = g.refreshRoutes(ctx)
+	}
+	return result, err
 }
 
 // AllowedRanges returns gateway.allowed_ranges from twarp.yaml.

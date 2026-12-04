@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +31,7 @@ func runCheckTunnel(t *testing.T, expect []sysexec.ExpectedCall) (Status, *sysex
 	runner := &sysexec.Fake{Expect: expect}
 	service := New(Deps{Runner: runner}, ActorTUI)
 	var status Status
-	service.checkTunnel(context.Background(), &status)
+	service.checkTunnel(context.Background(), &status, config.Config{})
 	return status, runner
 }
 
@@ -118,6 +121,132 @@ func TestCheckTunnelKeepsForeignAndPhysicalRoutesWithoutPrint(t *testing.T) {
 	}
 	if err := runner.Verify(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCheckTunnelGatewayOnlyRequiresOwnRouteAndRunningService(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		iface   string
+		address string
+		print   *sysexec.Response
+		active  bool
+		level   Level
+		detail  string
+	}{
+		{
+			name: "foreign tunnel uses legacy address", iface: "utun4", address: "172.19.0.1",
+			level: LevelWarn, detail: "twarp gateway routes are not active",
+		},
+		{
+			name: "physical route", iface: "en0",
+			level: LevelWarn, detail: "twarp gateway routes are not active",
+		},
+		{
+			name: "own selective tunnel", iface: "utun9", address: "172.20.0.1",
+			print:  &sysexec.Response{Output: []byte("state = running\n")},
+			active: true, level: LevelOK, detail: "holds gateway routes",
+		},
+		{
+			name: "stale selective tunnel", iface: "utun9", address: "172.20.0.1",
+			print: &sysexec.Response{Err: errors.New("Could not find specified service")},
+			level: LevelFail, detail: "holds gateway routes, but the sing-box service is not running",
+		},
+		{
+			name: "stopped selective tunnel", iface: "utun9", address: "172.20.0.1",
+			print: &sysexec.Response{Output: []byte("state = not running\n")},
+			level: LevelFail, detail: "holds gateway routes, but the sing-box service is not running",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			expect := []sysexec.ExpectedCall{{
+				Call:     sysexec.Call{Name: "route", Args: []string{"-n", "get", "172.20.0.2"}},
+				Response: sysexec.Response{Output: []byte("route to: 172.20.0.2\ninterface: " + tt.iface + "\n")},
+			}}
+			if tt.address != "" {
+				expect = append(expect, sysexec.ExpectedCall{
+					Call:     sysexec.Call{Name: "ifconfig", Args: []string{tt.iface}},
+					Response: sysexec.Response{Output: []byte(tt.iface + ": flags=8051\n\tinet " + tt.address + " --> " + tt.address + " netmask 0xfffffffc\n")},
+				})
+			}
+			if tt.print != nil {
+				expect = append(expect, sysexec.ExpectedCall{Call: checkTunnelPrintCall, Response: *tt.print})
+			}
+			runner := &sysexec.Fake{Expect: expect}
+			service := New(Deps{Runner: runner}, ActorTUI)
+			var status Status
+			service.checkTunnel(t.Context(), &status, config.Config{GatewayOnly: true})
+			check, ok := tunnelCheck(status)
+			if status.TunnelActive != tt.active || status.TunnelInterface != tt.iface || status.TunnelAddr != tt.address {
+				t.Fatalf("status = %+v, want interface %s address %s active %t", status, tt.iface, tt.address, tt.active)
+			}
+			if !ok || check.Level != tt.level || !strings.Contains(check.Detail, tt.detail) || strings.Contains(check.Detail, "default route") {
+				t.Fatalf("tunnel check = %+v, want %s with %q and no default-route claim", check, tt.level, tt.detail)
+			}
+			if err := runner.Verify(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+type statusTransport func(*http.Request) (*http.Response, error)
+
+func (transport statusTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return transport(request)
+}
+
+func TestStatusGatewayOnlyNetworkNeedsNeitherVPNNorGeo(t *testing.T) {
+	for _, oldSecret := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unused primary secret %t", oldSecret), func(t *testing.T) {
+			service, base := newTestService(t, 501)
+			path := filepath.Join(base, "home", "twarp.yaml")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = append(data, []byte("gateway_only: true\nvpn:\n  enabled: false\n")...)
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if oldSecret {
+				if err := config.SaveSecrets(filepath.Join(base, "home", "secrets.yaml"), config.Secrets{VPNURI: "not-a-vpn-uri"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
+				{Call: sysexec.Call{Name: "route", Args: []string{"-n", "get", "172.20.0.2"}}, Response: sysexec.Response{Output: []byte("route to: 172.20.0.2\ninterface: utun9\n")}},
+				{Call: sysexec.Call{Name: "ifconfig", Args: []string{"utun9"}}, Response: sysexec.Response{Output: []byte("utun9: flags=8051\n\tinet 172.20.0.1 --> 172.20.0.1 netmask 0xfffffffc\n")}},
+				{Call: checkTunnelPrintCall, Response: sysexec.Response{Output: []byte("state = running\n")}},
+			}}
+			service.deps.Runner = runner
+			service.deps.HTTPClient = &http.Client{Transport: statusTransport(func(request *http.Request) (*http.Response, error) {
+				if request.URL.Path != "/version" {
+					t.Errorf("unexpected primary egress HTTP request: %s", request.URL)
+					return nil, errors.New("unexpected egress probe")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"version":"1.14.3"}`)), Header: make(http.Header)}, nil
+			})}
+			service.deps.Dial = func(context.Context, string, string) (net.Conn, error) {
+				return (socksprobe.FakeServer{}).Dial(), nil
+			}
+			status := service.Status(t.Context(), StatusOptions{Network: true})
+			if status.Failed() || !status.TunnelActive || !status.GatewayReachable || status.EgressIP != "" {
+				t.Fatalf("gateway-only network status = %+v, want active gateway without primary egress", status)
+			}
+			check := gatewayCheck(t, status)
+			if check.Level != LevelOK || !strings.Contains(check.Detail, "connects to 100.64.0.53:53") {
+				t.Fatalf("gateway check = %+v, want upstream CONNECT probe", check)
+			}
+			for _, check := range status.Checks {
+				if check.Name == "geo" || check.Name == "egress" || check.Name == "secrets" {
+					t.Errorf("unneeded primary dependency check: %+v", check)
+				}
+			}
+			if err := runner.Verify(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

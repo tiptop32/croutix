@@ -59,8 +59,17 @@ func TestRunStartRequiresInstall(t *testing.T) {
 	}
 }
 
-func TestRunStartRefusesWhileAnotherVPNHoldsRoute(t *testing.T) {
+func installedStartFixture(t *testing.T) cliRenderFixture {
+	t.Helper()
 	fixture := newCLIRenderFixture(t, 0)
+	if err := os.WriteFile(filepath.Join(fixture.out, "config.json"), []byte(`{"inbounds":[{"type":"tun","address":["172.19.0.1/30"]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return fixture
+}
+
+func TestRunStartRefusesWhileAnotherVPNHoldsRoute(t *testing.T) {
+	fixture := installedStartFixture(t)
 	runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
 		{Call: routeCall, Response: sysexec.Response{Output: launchdFixture(t, "route-utun-outline.txt")}},
 		{Call: sysexec.Call{Name: "ifconfig", Args: []string{"utun7"}}, Response: sysexec.Response{Output: launchdFixture(t, "ifconfig-utun-outline.txt")}},
@@ -77,7 +86,7 @@ func TestRunStartRefusesWhileAnotherVPNHoldsRoute(t *testing.T) {
 }
 
 func TestRunStartLoadsUnloadedService(t *testing.T) {
-	fixture := newCLIRenderFixture(t, 0)
+	fixture := installedStartFixture(t)
 	runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
 		{Call: routeCall, Response: sysexec.Response{Output: launchdFixture(t, "route-en0.txt")}},
 		{Call: printCall, Response: sysexec.Response{Err: errors.New("Could not find service")}},
@@ -96,7 +105,7 @@ func TestRunStartLoadsUnloadedService(t *testing.T) {
 }
 
 func TestRunStartRestartsLoadedButInactiveService(t *testing.T) {
-	fixture := newCLIRenderFixture(t, 0)
+	fixture := installedStartFixture(t)
 	runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
 		{Call: routeCall, Response: sysexec.Response{Output: launchdFixture(t, "route-en0.txt")}},
 		{Call: printCall, Response: sysexec.Response{Output: []byte("state = not running\n")}},
@@ -115,7 +124,7 @@ func TestRunStartRestartsLoadedButInactiveService(t *testing.T) {
 }
 
 func TestRunStartEnablesActiveTunnel(t *testing.T) {
-	fixture := newCLIRenderFixture(t, 0)
+	fixture := installedStartFixture(t)
 	runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
 		{Call: routeCall, Response: sysexec.Response{Output: launchdFixture(t, "route-utun-own.txt")}},
 		{Call: sysexec.Call{Name: "ifconfig", Args: []string{"utun9"}}, Response: sysexec.Response{Output: launchdFixture(t, "ifconfig-utun-own.txt")}},
@@ -134,7 +143,7 @@ func TestRunStartEnablesActiveTunnel(t *testing.T) {
 }
 
 func TestRunStartEnablesRunningServiceWithoutRoute(t *testing.T) {
-	fixture := newCLIRenderFixture(t, 0)
+	fixture := installedStartFixture(t)
 	runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
 		{Call: routeCall, Response: sysexec.Response{Output: launchdFixture(t, "route-en0.txt")}},
 		{Call: printCall, Response: sysexec.Response{Output: []byte("state = running\n")}},
@@ -154,7 +163,7 @@ func TestRunStartEnablesRunningServiceWithoutRoute(t *testing.T) {
 // An unrecognized launchctl print failure must abort start before any state
 // change: only known absence markers may classify the service as unloaded.
 func TestRunStartFailsOnUnexpectedPrintError(t *testing.T) {
-	fixture := newCLIRenderFixture(t, 0)
+	fixture := installedStartFixture(t)
 	runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
 		{Call: routeCall, Response: sysexec.Response{Output: launchdFixture(t, "route-en0.txt")}},
 		{Call: printCall, Response: sysexec.Response{Err: errors.New("launchctl print: connect failed: Broken pipe")}},
@@ -204,7 +213,7 @@ func TestRunStartReenablesAfterStop(t *testing.T) {
 		{name: "loaded but inactive", printResp: sysexec.Response{Output: []byte("state = exited\n")}, then: kickstartCall},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			fixture := newCLIRenderFixture(t, 0)
+			fixture := installedStartFixture(t)
 			runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
 				{Call: routeCall, Response: sysexec.Response{Output: launchdFixture(t, "route-en0.txt")}},
 				{Call: printCall, Response: scenario.printResp},
@@ -238,7 +247,7 @@ func TestRunStartRecoversFromStaleOwnTunAfterStop(t *testing.T) {
 		{name: "loaded but inactive", printResp: sysexec.Response{Output: []byte("state = exited\n")}, then: kickstartCall},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			fixture := newCLIRenderFixture(t, 0)
+			fixture := installedStartFixture(t)
 			runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
 				{Call: routeCall, Response: sysexec.Response{Output: launchdFixture(t, "route-utun-own.txt")}},
 				{Call: sysexec.Call{Name: "ifconfig", Args: []string{"utun9"}}, Response: sysexec.Response{Output: launchdFixture(t, "ifconfig-utun-own.txt")}},
@@ -263,7 +272,7 @@ func TestRunStartRecoversFromStaleOwnTunAfterStop(t *testing.T) {
 // server on the local subnet answers outside the TUN. start and apply write
 // the files, stop removes them, and a foreign file is never touched.
 func TestResolverFilesFollowTunnelLifecycle(t *testing.T) {
-	fixture := newCLIRenderFixture(t, 0)
+	fixture := installedStartFixture(t)
 	resolverDir := filepath.Join(t.TempDir(), "resolver")
 	fixture.deps.ResolverDir = resolverDir
 	fixture.deps.FS = &cliFakeFS{}

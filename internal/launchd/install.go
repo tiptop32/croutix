@@ -111,7 +111,7 @@ func Install(ctx context.Context, deps Deps, options Options) error {
 	if _, err := singbox.Version(ctx, deps.Runner, options.Paths.SingBox); err != nil {
 		return err
 	}
-	conflict, err := DetectConflict(ctx, deps.Runner)
+	conflict, err := DetectConflict(ctx, deps.Runner, options.Config.GatewayOnly)
 	if err != nil {
 		return err
 	}
@@ -132,16 +132,24 @@ func Install(ctx context.Context, deps Deps, options Options) error {
 	if err != nil {
 		return err
 	}
-	geoPlist, err := GeoPlist(executable, options.Paths.Out)
-	if err != nil {
-		return err
+	var geoPlist []byte
+	if !options.Config.GatewayOnly {
+		geoPlist, err = GeoPlist(executable, options.Paths.Out)
+		if err != nil {
+			return err
+		}
 	}
 	daemonPlist, err := DaemonPlist(executable, options.Paths.Out, Owner{UID: uid, GID: gid, User: ownerName})
 	if err != nil {
 		return err
 	}
 
-	for _, directory := range []string{options.Paths.RulesDir(), options.Paths.GeoDir(), logDir, workingDir} {
+	directories := []string{options.Paths.RulesDir()}
+	if !options.Config.GatewayOnly {
+		directories = append(directories, options.Paths.GeoDir())
+	}
+	directories = append(directories, logDir, workingDir)
+	for _, directory := range directories {
 		if err := deps.FS.MkdirAll(directory, 0o755); err != nil {
 			return fmt.Errorf("create directory %q: %w", directory, err)
 		}
@@ -150,16 +158,18 @@ func Install(ctx context.Context, deps Deps, options Options) error {
 		return fmt.Errorf("give rule-set directory to sudo user: %w", err)
 	}
 
-	missingGeo, err := geoFilesMissing(deps.FS, options.Paths.GeoDir(), options.Config.VPN.ForceProviderDomains)
-	if err != nil {
-		return err
-	}
-	if missingGeo {
-		if options.GeoUpdate == nil {
-			return errors.New("geo update is unavailable")
+	if !options.Config.GatewayOnly {
+		missingGeo, err := geoFilesMissing(deps.FS, options.Paths.GeoDir(), options.Config.VPN.ForceProviderDomains)
+		if err != nil {
+			return err
 		}
-		if err := options.GeoUpdate(ctx); err != nil {
-			return fmt.Errorf("update geo rule-sets: %w", err)
+		if missingGeo {
+			if options.GeoUpdate == nil {
+				return errors.New("geo update is unavailable")
+			}
+			if err := options.GeoUpdate(ctx); err != nil {
+				return fmt.Errorf("update geo rule-sets: %w", err)
+			}
 		}
 	}
 
@@ -242,8 +252,10 @@ func Install(ctx context.Context, deps Deps, options Options) error {
 	if err := deps.FS.WriteFile(SingBoxPlistPath, singBoxPlist, 0o644); err != nil {
 		return restoreRuleSet(discardCandidate(fmt.Errorf("write sing-box plist: %w", err)))
 	}
-	if err := deps.FS.WriteFile(GeoPlistPath, geoPlist, 0o644); err != nil {
-		return restoreRuleSet(discardCandidate(fmt.Errorf("write geo plist: %w", err)))
+	if !options.Config.GatewayOnly {
+		if err := deps.FS.WriteFile(GeoPlistPath, geoPlist, 0o644); err != nil {
+			return restoreRuleSet(discardCandidate(fmt.Errorf("write geo plist: %w", err)))
+		}
 	}
 	if err := deps.FS.WriteFile(DaemonPlistPath, daemonPlist, 0o644); err != nil {
 		return restoreRuleSet(discardCandidate(fmt.Errorf("write twarpd plist: %w", err)))
@@ -257,13 +269,16 @@ func Install(ctx context.Context, deps Deps, options Options) error {
 	failAfterPromotion := func(cause error) error {
 		return restoreConfig(restoreRuleSet(cause))
 	}
-	// Set up the scheduled updater first, while the active tunnel is still up.
+	// Normal mode needs the updater. Do not remove an existing updater for
+	// selective mode until the replacement tunnel and daemon have started.
 	geoTarget := "system/" + sysexec.GeoLabel
-	if err := sysexec.Bootout(ctx, deps.Runner, geoTarget); err != nil {
-		return failAfterPromotion(fmt.Errorf("unload existing geo service: %w", err))
-	}
-	if err := sysexec.Bootstrap(ctx, deps.Runner, "system", GeoPlistPath); err != nil {
-		return failAfterPromotion(fmt.Errorf("load geo service: %w", err))
+	if !options.Config.GatewayOnly {
+		if err := sysexec.Bootout(ctx, deps.Runner, geoTarget); err != nil {
+			return failAfterPromotion(fmt.Errorf("unload existing geo service: %w", err))
+		}
+		if err := sysexec.Bootstrap(ctx, deps.Runner, "system", GeoPlistPath); err != nil {
+			return failAfterPromotion(fmt.Errorf("load geo service: %w", err))
+		}
 	}
 
 	if err := sysexec.Bootout(ctx, deps.Runner, sysexec.SystemTarget()); err != nil {
@@ -298,6 +313,14 @@ func Install(ctx context.Context, deps Deps, options Options) error {
 	}
 	if err := sysexec.Bootstrap(ctx, deps.Runner, "system", DaemonPlistPath); err != nil {
 		return fmt.Errorf("sing-box is running, but loading twarpd failed: %w", err)
+	}
+	if options.Config.GatewayOnly {
+		if err := sysexec.Bootout(ctx, deps.Runner, geoTarget); err != nil {
+			return fmt.Errorf("gateway-only tunnel is running, but unloading the geo service failed: %w", err)
+		}
+		if err := deps.FS.Remove(GeoPlistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("gateway-only tunnel is running, but removing the geo plist failed: %w", err)
+		}
 	}
 	return nil
 }

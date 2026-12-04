@@ -51,6 +51,50 @@ func TestRunInstallUsesLaunchdInstall(t *testing.T) {
 	}
 }
 
+func TestRunInstallGatewayOnlyWithoutSecretsOrGeo(t *testing.T) {
+	fixture := newCLIRenderFixture(t, 0)
+	path := filepath.Join(fixture.home, "twarp.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, []byte("gateway_only: true\nvpn:\n  enabled: false\n")...)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(fixture.home, "secrets.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(fixture.out, "geo")); err != nil {
+		t.Fatal(err)
+	}
+	absent := errors.New("No such process")
+	notLoaded := errors.New("service not found")
+	runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
+		{Call: sysexec.Call{Name: "/test/sing-box", Args: []string{"version"}}, Response: sysexec.Response{Output: []byte("sing-box version 1.14.3\n")}},
+		{Call: sysexec.Call{Name: "route", Args: []string{"-n", "get", "172.20.0.2"}}, Response: sysexec.Response{Output: []byte("interface: utun4\n")}},
+		{Call: sysexec.Call{Name: "ifconfig", Args: []string{"utun4"}}, Response: sysexec.Response{Output: []byte("utun4: flags=8051\n\tinet 172.19.0.1 --> 172.19.0.1 netmask 0xfffffffc\n")}},
+		{Call: sysexec.Call{Name: "launchctl", Args: []string{"print", "system/homebrew.mxcl.sing-box"}}, Response: sysexec.Response{Err: notLoaded}},
+		{Call: sysexec.Call{Name: "launchctl", Args: []string{"print", "gui/501/homebrew.mxcl.sing-box"}}, Response: sysexec.Response{Err: notLoaded}},
+		{Call: sysexec.Call{Name: "/test/sing-box", Args: []string{"check", "-c", filepath.Join(fixture.out, "config.json.candidate")}}},
+		{Call: sysexec.Call{Name: "launchctl", Args: []string{"bootout", "system/dev.twarp.singbox"}}, Response: sysexec.Response{Err: absent}},
+		{Call: sysexec.Call{Name: "launchctl", Args: []string{"enable", sysexec.SystemTarget()}}},
+		{Call: sysexec.Call{Name: "launchctl", Args: []string{"bootstrap", "system", launchd.SingBoxPlistPath}}},
+		{Call: sysexec.Call{Name: "launchctl", Args: []string{"bootout", "system/dev.twarp.daemon"}}, Response: sysexec.Response{Err: absent}},
+		{Call: sysexec.Call{Name: "launchctl", Args: []string{"bootstrap", "system", launchd.DaemonPlistPath}}},
+		{Call: sysexec.Call{Name: "launchctl", Args: []string{"bootout", "system/dev.twarp.geo"}}, Response: sysexec.Response{Err: absent}},
+	}}
+	fixture.deps.Runner, fixture.deps.FS = runner, &cliFakeFS{}
+	fixture.deps.Executable = func() (string, error) { return "/test/twarp", nil }
+	stdout, stderr, code := runCLIForTest([]string{"install"}, fixture.deps)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "installed sing-box and twarpd launchd services") {
+		t.Fatalf("gateway-only install = (%d, %q, %q), want services installed without geo or VPN", code, stdout, stderr)
+	}
+	if err := runner.Verify(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRunUninstallUsesLaunchdUninstallAndKeepsData(t *testing.T) {
 	fixture := newCLIRenderFixture(t, 0)
 	runner := &sysexec.Fake{Expect: []sysexec.ExpectedCall{
