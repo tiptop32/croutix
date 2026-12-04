@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/tiptop32/twarp/internal/config"
@@ -18,11 +17,8 @@ func (s *Service) SyncResolvers(ctx context.Context, cfg config.Config) (string,
 		return "", nil
 	}
 	domains := cfg.Gateway.Domains
-	if len(cfg.VPN.Tunnels) != 0 {
-		domains = slices.Clone(domains)
-		for _, tunnel := range cfg.VPN.Tunnels {
-			domains = append(domains, tunnel.Domains...)
-		}
+	for _, tunnel := range cfg.ActiveTunnels() {
+		domains = append(domains, tunnel.Domains...)
 	}
 	result, err := resolver.Sync(s.deps.ResolverDir, domains, render.TUNDNS)
 	if result.Changed {

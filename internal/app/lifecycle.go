@@ -287,7 +287,7 @@ func (s *Service) Apply(ctx context.Context) (string, error) {
 		return "", s.failApply(cause)
 	}
 	result := "kickstarted"
-	hasXray := slices.ContainsFunc(cfg.VPN.Tunnels, func(tunnel config.Tunnel) bool { return tunnel.Xray != nil })
+	hasXray := slices.ContainsFunc(cfg.ActiveTunnels(), func(tunnel config.Tunnel) bool { return tunnel.Xray != nil })
 	if serviceState == sysexec.ServiceRunning && !hasXray {
 		if err := singbox.Reload(ctx, s.deps.Runner); err != nil {
 			return failAfterPromotion(fmt.Errorf("reload sing-box: %w", err), true)

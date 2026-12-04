@@ -63,7 +63,9 @@ type DirectConfig struct {
 }
 
 // VPNConfig configures the primary resolver and ordered additional tunnels.
+// Enabled is nil when twarp.yaml does not set vpn.enabled; nil means enabled.
 type VPNConfig struct {
+	Enabled              *bool
 	DNS                  string
 	ForceProviderDomains bool
 	CIDRs                []string
@@ -71,9 +73,11 @@ type VPNConfig struct {
 	Tunnels              []Tunnel
 }
 
-// Tunnel is a validated additional VPN and its traffic selectors.
+// Tunnel is a validated additional VPN and its traffic selectors. Enabled is
+// nil when twarp.yaml does not set it; nil means enabled.
 type Tunnel struct {
 	Name             string
+	Enabled          *bool
 	DNS              string
 	DNSExplicit      bool
 	Domains          []string
@@ -81,6 +85,9 @@ type Tunnel struct {
 	ProcessPathRegex []string
 	Xray             *XrayPorts
 }
+
+// Disabled reports whether this tunnel is switched off in twarp.yaml.
+func (t Tunnel) Disabled() bool { return t.Enabled != nil && !*t.Enabled }
 
 // Tag returns the sing-box outbound tag for this tunnel.
 func (t Tunnel) Tag() string { return "vpn-" + t.Name }
@@ -95,6 +102,7 @@ type XrayPorts struct {
 
 type rawTunnel struct {
 	Name             string     `yaml:"name"`
+	Enabled          *bool      `yaml:"enabled"`
 	DNS              string     `yaml:"dns"`
 	Domains          []string   `yaml:"domains"`
 	CIDRs            []string   `yaml:"cidrs"`
@@ -155,6 +163,7 @@ type rawConfig struct {
 		LocalDomains []string `yaml:"local_domains"`
 	} `yaml:"direct"`
 	VPN struct {
+		Enabled              *bool       `yaml:"enabled"`
 		DNS                  string      `yaml:"dns"`
 		Tunnels              []rawTunnel `yaml:"tunnels"`
 		ForceProviderDomains bool        `yaml:"force_provider_domains"`
@@ -353,41 +362,16 @@ func validateConfig(raw rawConfig) (Config, error) {
 	if err := validateVPNSelectors("vpn", raw.VPN.CIDRs, raw.VPN.ProcessPathRegex); err != nil {
 		return Config{}, err
 	}
+	vpnProxyPort, err := raw.vpnProxy()
+	if err != nil {
+		return Config{}, errors.New("vpn_proxy_port must be an integer from 0 to 65535")
+	}
 	tunnels, err := validateTunnels(raw.VPN.Tunnels, raw.VPN.DNS)
 	if err != nil {
 		return Config{}, err
 	}
-	if !validHostPort(raw.ClashAPI) {
-		return Config{}, errors.New("clash_api must be host:port with a port from 1 to 65535")
-	}
-	if _, ok := validLogLevels[raw.LogLevel]; !ok {
-		return Config{}, errors.New("log_level must be one of trace, debug, info, warn, error")
-	}
-	var vpnProxyPort uint16
-	if raw.VPNProxy.Kind != 0 {
-		if raw.VPNProxy.Kind != yaml.ScalarNode || raw.VPNProxy.ShortTag() != "!!int" || raw.VPNProxy.Decode(&vpnProxyPort) != nil {
-			return Config{}, errors.New("vpn_proxy_port must be an integer from 0 to 65535")
-		}
-	}
-	if vpnProxyPort != 0 {
-		_, clashPort, _ := net.SplitHostPort(raw.ClashAPI)
-		if port, _ := strconv.ParseUint(clashPort, 10, 16); uint16(port) == vpnProxyPort {
-			return Config{}, errors.New("vpn_proxy_port must differ from the clash_api port")
-		}
-	}
-	if err := validateXrayPorts(tunnels, vpnProxyPort, raw.ClashAPI, raw.Gateway.Socks); err != nil {
+	if err := validateConfigTail(raw, tunnels, vpnProxyPort); err != nil {
 		return Config{}, err
-	}
-	if (raw.VPNProxyTLSCert == "") != (raw.VPNProxyTLSKey == "") {
-		return Config{}, errors.New("vpn_proxy_tls_cert and vpn_proxy_tls_key must be set together")
-	}
-	if raw.VPNProxyTLSCert != "" {
-		if vpnProxyPort == 0 {
-			return Config{}, errors.New("VPN proxy TLS requires vpn_proxy_port")
-		}
-		if !filepath.IsAbs(raw.VPNProxyTLSCert) || !filepath.IsAbs(raw.VPNProxyTLSKey) {
-			return Config{}, errors.New("vpn_proxy_tls_cert and vpn_proxy_tls_key must be absolute paths")
-		}
 	}
 
 	return Config{
@@ -399,7 +383,7 @@ func validateConfig(raw rawConfig) (Config, error) {
 		},
 		Direct: DirectConfig{DNS: raw.Direct.DNS, LocalDomains: localDomains},
 		VPN: VPNConfig{
-			DNS: raw.VPN.DNS, ForceProviderDomains: raw.VPN.ForceProviderDomains,
+			Enabled: raw.VPN.Enabled, DNS: raw.VPN.DNS, ForceProviderDomains: raw.VPN.ForceProviderDomains,
 			CIDRs: raw.VPN.CIDRs, ProcessPathRegex: raw.VPN.ProcessPathRegex, Tunnels: tunnels,
 		},
 		ClashAPI: raw.ClashAPI,
@@ -409,6 +393,65 @@ func validateConfig(raw rawConfig) (Config, error) {
 		VPNProxyTLSCert: raw.VPNProxyTLSCert,
 		VPNProxyTLSKey:  raw.VPNProxyTLSKey,
 	}, nil
+}
+
+// validateConfigTail checks the parts of the config that depend on the
+// declared tunnels, including disabled ones: their Xray ports stay reserved
+// so re-enabling cannot collide with an unrelated listener.
+func validateConfigTail(raw rawConfig, tunnels []Tunnel, vpnProxyPort uint16) error {
+	if !validHostPort(raw.ClashAPI) {
+		return errors.New("clash_api must be host:port with a port from 1 to 65535")
+	}
+	if _, ok := validLogLevels[raw.LogLevel]; !ok {
+		return errors.New("log_level must be one of trace, debug, info, warn, error")
+	}
+	if vpnProxyPort != 0 {
+		_, clashPort, _ := net.SplitHostPort(raw.ClashAPI)
+		if port, _ := strconv.ParseUint(clashPort, 10, 16); uint16(port) == vpnProxyPort {
+			return errors.New("vpn_proxy_port must differ from the clash_api port")
+		}
+	}
+	if err := validateXrayPorts(tunnels, vpnProxyPort, raw.ClashAPI, raw.Gateway.Socks); err != nil {
+		return err
+	}
+	if (raw.VPNProxyTLSCert == "") != (raw.VPNProxyTLSKey == "") {
+		return errors.New("vpn_proxy_tls_cert and vpn_proxy_tls_key must be set together")
+	}
+	if raw.VPNProxyTLSCert != "" {
+		if vpnProxyPort == 0 {
+			return errors.New("VPN proxy TLS requires vpn_proxy_port")
+		}
+		if !filepath.IsAbs(raw.VPNProxyTLSCert) || !filepath.IsAbs(raw.VPNProxyTLSKey) {
+			return errors.New("vpn_proxy_tls_cert and vpn_proxy_tls_key must be absolute paths")
+		}
+	}
+	return nil
+}
+
+// VPNEnabled reports whether the primary VPN is switched on. A missing
+// vpn.enabled key means enabled.
+func (c Config) VPNEnabled() bool { return c.VPN.Enabled == nil || *c.VPN.Enabled }
+
+// ActiveTunnels returns the enabled tunnels in declaration order.
+func (c Config) ActiveTunnels() []Tunnel {
+	active := make([]Tunnel, 0, len(c.VPN.Tunnels))
+	for _, tunnel := range c.VPN.Tunnels {
+		if !tunnel.Disabled() {
+			active = append(active, tunnel)
+		}
+	}
+	return active
+}
+
+func (raw rawConfig) vpnProxy() (uint16, error) {
+	if raw.VPNProxy.Kind == 0 {
+		return 0, nil
+	}
+	var port uint16
+	if raw.VPNProxy.Kind != yaml.ScalarNode || raw.VPNProxy.ShortTag() != "!!int" || raw.VPNProxy.Decode(&port) != nil {
+		return 0, errors.New("not an integer")
+	}
+	return port, nil
 }
 
 func validateTunnels(raw []rawTunnel, defaultDNS string) ([]Tunnel, error) {
@@ -444,7 +487,7 @@ func validateTunnels(raw []rawTunnel, defaultDNS string) ([]Tunnel, error) {
 		if err := validateVPNSelectors(field, t.CIDRs, t.ProcessPathRegex); err != nil {
 			return nil, err
 		}
-		tunnels = append(tunnels, Tunnel{Name: t.Name, DNS: t.DNS, DNSExplicit: explicitDNS, Domains: domains, CIDRs: t.CIDRs, ProcessPathRegex: t.ProcessPathRegex, Xray: t.Xray})
+		tunnels = append(tunnels, Tunnel{Name: t.Name, Enabled: t.Enabled, DNS: t.DNS, DNSExplicit: explicitDNS, Domains: domains, CIDRs: t.CIDRs, ProcessPathRegex: t.ProcessPathRegex, Xray: t.Xray})
 	}
 	return tunnels, nil
 }

@@ -231,6 +231,17 @@ func TestLoadAcceptsGatewaySOCKSHostNames(t *testing.T) {
 	}
 }
 
+// A disabled tunnel keeps its Xray port reservations in config validation:
+// re-enabling later must not collide with an unrelated listener.
+func TestLoadKeepsDisabledTunnelXrayPorts(t *testing.T) {
+	t.Parallel()
+	prefix := "vpn:\n  tunnels:\n"
+	first := "    - name: second\n      enabled: false\n      domains: [example.test]\n      xray: {listen_port: 19080, bridge_port: 19081}\n"
+	if _, err := config.Load(writeFile(t, "twarp.yaml", 0o600, validConfig()+prefix+first)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLoadAdditionalVPNs(t *testing.T) {
 	t.Parallel()
 	const prefix = "vpn:\n  tunnels:\n"

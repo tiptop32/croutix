@@ -95,7 +95,7 @@ func (s *Service) Routes(ctx context.Context) (Routes, error) {
 			routes.VPNProtocol = vpnProtocol(outbound)
 		}
 	}
-	for _, tunnel := range cfg.VPN.Tunnels {
+	for _, tunnel := range cfg.ActiveTunnels() {
 		routes.Tunnels = append(routes.Tunnels, describeTunnel(tunnel, secrets.VPNURIs[tunnel.Name]))
 	}
 	for _, rule := range rules {

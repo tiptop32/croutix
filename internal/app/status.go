@@ -134,7 +134,7 @@ func (s *Service) Status(ctx context.Context, options StatusOptions) Status {
 			s.checkEgress(ctx, &status, secrets.VPNURI)
 		}
 	}
-	if err == nil && len(cfg.VPN.Tunnels) != 0 {
+	if err == nil && len(cfg.ActiveTunnels()) != 0 {
 		s.checkAdditionalVPNs(ctx, &status, cfg, secrets, options.Network)
 	}
 	return status
@@ -147,7 +147,7 @@ func (s *Service) checkAdditionalVPNs(ctx context.Context, status *Status, cfg c
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	for _, tunnel := range cfg.VPN.Tunnels {
+	for _, tunnel := range cfg.ActiveTunnels() {
 		info := describeTunnel(tunnel, secrets.VPNURIs[tunnel.Name])
 		switch {
 		case info.Problem != "":

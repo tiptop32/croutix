@@ -47,10 +47,17 @@ type Options struct {
 }
 
 // Render returns a complete sing-box configuration as indented JSON.
+//
+// Directions can be switched off in twarp.yaml: vpn.enabled: false removes
+// the primary VPN, vpn.tunnels[].enabled: false removes one named tunnel.
+// A disabled direction disappears entirely: no outbound, no DNS transport,
+// no rules, so its selected traffic falls through to the remaining rules
+// (gateway, direct, geo-ru). The default route becomes direct.
 func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, opts Options) ([]byte, error) {
 	if _, err := RenderRuleSet(prefixes); err != nil {
 		return nil, err
 	}
+	tunnels := cfg.ActiveTunnels()
 	ruleSets, err := routeRuleSets(opts.Paths, cfg.VPN.ForceProviderDomains)
 	if err != nil {
 		return nil, err
@@ -64,18 +71,6 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 		return nil, err
 	}
 	host, port, socksPrefix := socks.Addr().String(), socks.Port(), hostPrefix(socks.Addr())
-	vpn, err := uri.Parse(secrets.VPNURI)
-	if err != nil {
-		return nil, fmt.Errorf("parse VPN URI: %w", err)
-	}
-	if vpn.Network == "xhttp" {
-		return nil, errors.New("primary VPN does not support XHTTP; use a named tunnel with xray configured")
-	}
-	// Keep the historical default HTTPS port for the primary resolver.
-	dns, err := vpnDNS(cfg.VPN.DNS, "remote", "vpn", false)
-	if err != nil {
-		return nil, err
-	}
 
 	outbounds := []singbox.Outbound{
 		{Type: "direct", Tag: "direct"},
@@ -83,16 +78,34 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 			Type: "socks", Tag: "gateway", Server: host, ServerPort: port, Version: "5",
 			Username: secrets.GatewaySocksUser, Password: secrets.GatewaySocksPassword,
 		},
-		vpn,
 	}
-	servers := make([]singbox.DNSServer, 0, 4+len(cfg.VPN.Tunnels))
+	servers := make([]singbox.DNSServer, 0, 3+len(tunnels))
 	servers = append(servers,
 		singbox.DNSServer{Type: "tcp", Tag: "gateway", Server: cfg.Gateway.DNS, Detour: "gateway"},
 		singbox.DNSServer{Type: "udp", Tag: "direct", Server: cfg.Direct.DNS},
-		singbox.DNSServer{Type: "local", Tag: "local"}, dns,
+		singbox.DNSServer{Type: "local", Tag: "local"},
 	)
+	var dns singbox.DNSServer
+	vpnOn := cfg.VPNEnabled()
+	if vpnOn {
+		vpn, err := uri.Parse(secrets.VPNURI)
+		if err != nil {
+			return nil, fmt.Errorf("parse VPN URI: %w", err)
+		}
+		if vpn.Network == "xhttp" {
+			return nil, errors.New("primary VPN does not support XHTTP; use a named tunnel with xray configured")
+		}
+		// Keep the historical default HTTPS port for the primary resolver.
+		dns, err = vpnDNS(cfg.VPN.DNS, "remote", "vpn", false)
+		if err != nil {
+			return nil, err
+		}
+		outbounds = append(outbounds, vpn)
+		servers = append(servers, dns)
+	}
 	inbounds := []singbox.Inbound{inbound}
-	for _, tunnel := range cfg.VPN.Tunnels {
+
+	for _, tunnel := range tunnels {
 		raw := secrets.VPNURIs[tunnel.Name]
 		if raw == "" {
 			return nil, fmt.Errorf("VPN tunnel %q: import a VPN URI first", tunnel.Name)
@@ -152,22 +165,26 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 		inbounds = append(inbounds, proxy)
 	}
 
+	final := "vpn"
+	if !vpnOn {
+		final = "direct"
+	}
 	generated := singbox.Config{
 		Log:       singbox.Log{Level: cfg.LogLevel},
 		Inbounds:  inbounds,
 		Outbounds: outbounds,
 		DNS: singbox.DNS{
 			Servers:  servers,
-			Rules:    dnsRules(cfg),
+			Rules:    dnsRules(cfg, tunnels, vpnOn),
 			Final:    "remote",
 			Strategy: "prefer_ipv4",
 			// A shared IP must not inherit another connection's VPN selection.
-			ReverseMapping: len(cfg.VPN.Tunnels) == 0,
+			ReverseMapping: len(tunnels) == 0,
 		},
 		Route: singbox.Route{
-			Rules:                 routeRules(cfg, socksPrefix),
+			Rules:                 routeRules(cfg, tunnels, socksPrefix, vpnOn),
 			RuleSets:              ruleSets,
-			Final:                 "vpn",
+			Final:                 final,
 			AutoDetectInterface:   true,
 			DefaultDomainResolver: "direct",
 		},
@@ -204,31 +221,34 @@ func vpnDNS(raw, tag, detour string, includePort bool) (singbox.DNSServer, error
 }
 
 // dnsRules resolves gateway domains through the gateway DNS first; everything
-// unmatched falls through to the remote resolver over the vpn.
-func dnsRules(cfg config.Config) []singbox.DNSRule {
+// unmatched falls through to the remote resolver over the vpn. A disabled
+// vpn keeps its rules away: unmatched domains resolve direct.
+func dnsRules(cfg config.Config, tunnels []config.Tunnel, vpnOn bool) []singbox.DNSRule {
 	rules := []singbox.DNSRule{{DomainSuffix: cfg.Gateway.Domains, Server: "gateway"}}
-	if len(cfg.VPN.Tunnels) == 0 && cfg.VPN.ForceProviderDomains {
-		rules = append(rules, singbox.DNSRule{RuleSet: providerRuleSets, Server: "remote"})
+	if vpnOn {
+		if len(tunnels) == 0 && cfg.VPN.ForceProviderDomains {
+			rules = append(rules, singbox.DNSRule{RuleSet: providerRuleSets, Server: "remote"})
+		}
+		// A rule without conditions matches everything in sing-box, so the
+		// optional local_domains rule exists only when the list is non-empty.
+		if len(cfg.Direct.LocalDomains) > 0 {
+			rules = append(rules, singbox.DNSRule{DomainSuffix: cfg.Direct.LocalDomains, Server: "local"})
+		}
 	}
-	// A rule without conditions matches everything in sing-box, so the optional
-	// local_domains rule exists only when the list is non-empty.
-	if len(cfg.Direct.LocalDomains) > 0 {
-		rules = append(rules, singbox.DNSRule{DomainSuffix: cfg.Direct.LocalDomains, Server: "local"})
-	}
-	for _, tunnel := range cfg.VPN.Tunnels {
+	for _, tunnel := range tunnels {
 		if len(tunnel.ProcessPathRegex) > 0 {
 			rules = append(rules, singbox.DNSRule{ProcessPathRegex: tunnel.ProcessPathRegex, Server: tunnel.Tag() + "-dns"})
 		}
 	}
-	for _, tunnel := range cfg.VPN.Tunnels {
+	for _, tunnel := range tunnels {
 		if len(tunnel.Domains) > 0 {
 			rules = append(rules, singbox.DNSRule{DomainSuffix: tunnel.Domains, Server: tunnel.Tag() + "-dns"})
 		}
 	}
-	if len(cfg.VPN.Tunnels) != 0 && cfg.VPN.ForceProviderDomains {
+	if len(tunnels) != 0 && cfg.VPN.ForceProviderDomains {
 		rules = append(rules, singbox.DNSRule{RuleSet: providerRuleSets, Server: "remote"})
 	}
-	if len(cfg.VPN.ProcessPathRegex) != 0 {
+	if vpnOn && len(cfg.VPN.ProcessPathRegex) != 0 {
 		rules = append(rules, singbox.DNSRule{ProcessPathRegex: cfg.VPN.ProcessPathRegex, Server: "remote"})
 	}
 	return append(rules,
@@ -243,7 +263,7 @@ func LoopbackListeners(cfg config.Config) []singbox.LoopbackListener {
 	if cfg.VPNProxy != 0 {
 		listeners = append(listeners, singbox.LoopbackListener{Port: cfg.VPNProxy, Tag: singbox.VPNProxyTag, Field: "vpn_proxy_port"})
 	}
-	for _, tunnel := range cfg.VPN.Tunnels {
+	for _, tunnel := range cfg.ActiveTunnels() {
 		if tunnel.Xray != nil {
 			listeners = append(listeners, singbox.LoopbackListener{Port: tunnel.Xray.Bridge, Tag: xray.BridgeTag(tunnel), Field: "vpn.tunnels." + tunnel.Name + ".xray.bridge_port"})
 		}
@@ -252,25 +272,31 @@ func LoopbackListeners(cfg config.Config) []singbox.LoopbackListener {
 }
 
 // RouteRules returns the route rules Render writes, in order, so front ends can
-// show the routing that sing-box actually runs. The final outbound is vpn.
+// show the routing that sing-box actually runs. The final outbound is vpn, or
+// direct when the primary VPN is disabled.
 func RouteRules(cfg config.Config, gatewaySocks netip.AddrPort) ([]singbox.RouteRule, error) {
 	socks, err := gatewayEndpoint(cfg, gatewaySocks)
 	if err != nil {
 		return nil, err
 	}
-	return routeRules(cfg, hostPrefix(socks.Addr())), nil
+	return routeRules(cfg, cfg.ActiveTunnels(), hostPrefix(socks.Addr()), cfg.VPNEnabled()), nil
 }
 
 // routeRules keeps the gateway rules ahead of ip_is_private: gateway hosts in
-// RFC1918 ranges would otherwise go direct. Unmatched traffic goes to the vpn.
-func routeRules(cfg config.Config, socksPrefix string) []singbox.RouteRule {
+// RFC1918 ranges would otherwise go direct. Unmatched traffic goes to the vpn,
+// or direct when the primary VPN is disabled.
+func routeRules(cfg config.Config, tunnels []config.Tunnel, socksPrefix string, vpnOn bool) []singbox.RouteRule {
 	// Start with the dedicated listener when configured; it must win over
 	// split-routing, including the DNS hijack on the TUN.
 	rules := make([]singbox.RouteRule, 0, 10)
 	if cfg.VPNProxy != 0 {
-		rules = append(rules, singbox.RouteRule{Inbound: []string{singbox.VPNProxyTag}, Outbound: "vpn"})
+		proxy := "vpn"
+		if !vpnOn {
+			proxy = "reject"
+		}
+		rules = append(rules, singbox.RouteRule{Inbound: []string{singbox.VPNProxyTag}, Outbound: proxy})
 	}
-	for _, tunnel := range cfg.VPN.Tunnels {
+	for _, tunnel := range tunnels {
 		if tunnel.Xray != nil {
 			rules = append(rules, singbox.RouteRule{Inbound: []string{xray.BridgeTag(tunnel)}, Outbound: "direct"})
 		}
@@ -284,15 +310,15 @@ func routeRules(cfg config.Config, socksPrefix string) []singbox.RouteRule {
 		singbox.RouteRule{IPIsPrivate: true, Outbound: "direct"},
 	)
 	local := singbox.RouteRule{DomainSuffix: cfg.Direct.LocalDomains, Outbound: "direct"}
-	if len(cfg.VPN.Tunnels) != 0 && len(cfg.Direct.LocalDomains) != 0 {
+	if len(tunnels) != 0 && len(cfg.Direct.LocalDomains) != 0 {
 		rules = append(rules, local)
 	}
-	for _, tunnel := range cfg.VPN.Tunnels {
+	for _, tunnel := range tunnels {
 		if len(tunnel.ProcessPathRegex) > 0 {
 			rules = append(rules, singbox.RouteRule{ProcessPathRegex: tunnel.ProcessPathRegex, Outbound: tunnel.Tag()})
 		}
 	}
-	for _, tunnel := range cfg.VPN.Tunnels {
+	for _, tunnel := range tunnels {
 		tag := tunnel.Tag()
 		if len(tunnel.Domains) > 0 {
 			rules = append(rules, singbox.RouteRule{DomainSuffix: tunnel.Domains, Outbound: tag})
@@ -301,16 +327,18 @@ func routeRules(cfg config.Config, socksPrefix string) []singbox.RouteRule {
 			rules = append(rules, singbox.RouteRule{IPCIDR: tunnel.CIDRs, Outbound: tag})
 		}
 	}
-	if cfg.VPN.ForceProviderDomains {
-		rules = append(rules, singbox.RouteRule{RuleSet: providerRuleSets, Outbound: "vpn"})
+	if vpnOn {
+		if cfg.VPN.ForceProviderDomains {
+			rules = append(rules, singbox.RouteRule{RuleSet: providerRuleSets, Outbound: "vpn"})
+		}
+		if len(cfg.VPN.CIDRs) != 0 {
+			rules = append(rules, singbox.RouteRule{IPCIDR: cfg.VPN.CIDRs, Outbound: "vpn"})
+		}
 	}
-	if len(cfg.VPN.CIDRs) != 0 {
-		rules = append(rules, singbox.RouteRule{IPCIDR: cfg.VPN.CIDRs, Outbound: "vpn"})
-	}
-	if len(cfg.VPN.Tunnels) == 0 && len(cfg.Direct.LocalDomains) != 0 {
+	if len(tunnels) == 0 && len(cfg.Direct.LocalDomains) != 0 {
 		rules = append(rules, local)
 	}
-	if len(cfg.VPN.ProcessPathRegex) != 0 {
+	if vpnOn && len(cfg.VPN.ProcessPathRegex) != 0 {
 		rules = append(rules, singbox.RouteRule{ProcessPathRegex: cfg.VPN.ProcessPathRegex, Outbound: "vpn"})
 	}
 	return append(rules,

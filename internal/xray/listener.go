@@ -16,10 +16,11 @@ import (
 func AgentLabel(name string) string { return "dev.twarp.xray-" + name }
 
 // CheckPorts rejects unrelated listeners before sing-box commits new routes.
-// An unbound port is valid: the owner may not be logged in yet.
+// An unbound port is valid: the owner may not be logged in yet. Disabled
+// tunnels are skipped: their agent may be uninstalled while the tunnel is off.
 func CheckPorts(ctx context.Context, runner sysexec.Runner, uid int, tunnels []config.Tunnel) error {
 	for _, tunnel := range tunnels {
-		if tunnel.Xray == nil {
+		if tunnel.Xray == nil || tunnel.Disabled() {
 			continue
 		}
 		target := sysexec.GUIDomain(uid) + "/" + AgentLabel(tunnel.Name)

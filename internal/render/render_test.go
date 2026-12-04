@@ -507,6 +507,102 @@ func TestLegacyPrimaryVPNRulesKeepTheirPlaceBehindNamedTunnels(t *testing.T) {
 	}
 }
 
+// Disabling a direction removes it entirely: the vpn outbound, its DNS
+// transport and every rule that targets it. Its selected traffic falls
+// through to direct, and the route final follows.
+func TestRenderDisabledDirectionsDropOutboundDNSAndRules(t *testing.T) {
+	out := t.TempDir()
+	createGeoPlaceholders(t, out)
+	text := "gateway:\n  socks: 192.0.2.10:1080\n  domains: [gateway.example]\n  dns: 192.0.2.53\ndirect:\n  local_domains: [home.arpa]\nvpn:\n  cidrs: [198.51.100.7/24]\n  tunnels:\n    - name: off\n      enabled: false\n      domains: [ai.example]\n    - name: on\n      domains: [selected.example]\n"
+	path := filepath.Join(out, "twarp.yaml")
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets := testSecrets(t)
+	secrets.VPNURIs = map[string]string{"off": secrets.VPNURI, "on": secrets.VPNURI}
+	data, err := render.Render(cfg, secrets, nil, render.Options{Paths: config.Paths{Out: out}, Inbound: render.InboundTUN})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rendered singbox.Config
+	if err := json.Unmarshal(data, &rendered); err != nil {
+		t.Fatal(err)
+	}
+	for _, outbound := range rendered.Outbounds {
+		if outbound.Tag == "vpn-off" {
+			t.Fatal("disabled tunnel kept its outbound")
+		}
+	}
+	for _, server := range rendered.DNS.Servers {
+		if server.Tag == "vpn-off-dns" {
+			t.Fatal("disabled tunnel kept its DNS transport")
+		}
+	}
+	var final string
+	for _, rule := range rendered.Route.Rules {
+		if rule.Outbound == "vpn-off" {
+			t.Fatal("disabled tunnel kept a route rule")
+		}
+	}
+	final = rendered.Route.Final
+	if final != "vpn" {
+		t.Fatalf("route final = %q, want vpn with the primary enabled", final)
+	}
+}
+
+// With the primary VPN disabled nothing targets the vpn outbound: the route
+// final becomes direct and the proxy listener must not hand traffic to a
+// removed outbound.
+func TestRenderDisabledPrimaryVPNFinalDirectAndProxyReject(t *testing.T) {
+	out := t.TempDir()
+	createGeoPlaceholders(t, out)
+	text := "gateway:\n  socks: 192.0.2.10:1080\n  domains: [gateway.example]\n  dns: 192.0.2.53\nvpn:\n  enabled: false\n  cidrs: [198.51.100.7/24]\nvpn_proxy_port: 18991\nclash_api: 127.0.0.1:9090\nlog_level: warn\n"
+	path := filepath.Join(out, "twarp.yaml")
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := render.Render(cfg, testSecrets(t), nil, render.Options{Paths: config.Paths{Out: out}, Inbound: render.InboundTUN})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rendered singbox.Config
+	if err := json.Unmarshal(data, &rendered); err != nil {
+		t.Fatal(err)
+	}
+	for _, outbound := range rendered.Outbounds {
+		if outbound.Tag == "vpn" {
+			t.Fatal("disabled primary VPN kept its outbound")
+		}
+	}
+	for _, server := range rendered.DNS.Servers {
+		if server.Tag == "remote" {
+			t.Fatal("disabled primary VPN kept its DNS transport")
+		}
+	}
+	if rendered.Route.Final != "direct" {
+		t.Fatalf("route final = %q, want direct", rendered.Route.Final)
+	}
+	for _, rule := range rendered.Route.Rules {
+		if rule.Outbound == "vpn" {
+			t.Fatal("disabled primary VPN kept a route rule")
+		}
+		if len(rule.Inbound) == 1 && rule.Inbound[0] == singbox.VPNProxyTag && rule.Outbound != "reject" {
+			t.Fatalf("vpn_proxy inbound routes to %q, want reject", rule.Outbound)
+		}
+	}
+	if rendered.DNS.Final != "remote" {
+		t.Fatalf("dns final = %q, want remote over the remaining servers", rendered.DNS.Final)
+	}
+}
+
 func TestAtomicWritersModesAndOnChange(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "nested", "config.json")

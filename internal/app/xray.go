@@ -35,6 +35,9 @@ func (s *Service) InstallXray(ctx context.Context, name string) error {
 		return err
 	}
 	for _, tunnel := range cfg.VPN.Tunnels {
+		if tunnel.Name == name && tunnel.Disabled() {
+			return fmt.Errorf("VPN tunnel %q is disabled (enabled: false in twarp.yaml)", name)
+		}
 		if tunnel.Name == name && tunnel.Xray != nil {
 			return s.installXray(ctx, job, tunnel)
 		}
