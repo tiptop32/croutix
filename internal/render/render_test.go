@@ -598,8 +598,8 @@ func TestRenderDisabledPrimaryVPNFinalDirectAndProxyReject(t *testing.T) {
 			t.Fatalf("vpn_proxy inbound routes to %q, want reject", rule.Outbound)
 		}
 	}
-	if rendered.DNS.Final != "remote" {
-		t.Fatalf("dns final = %q, want remote over the remaining servers", rendered.DNS.Final)
+	if rendered.DNS.Final != "direct" {
+		t.Fatalf("dns final = %q, want direct with the primary VPN disabled", rendered.DNS.Final)
 	}
 }
 

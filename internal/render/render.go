@@ -169,6 +169,12 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 	if !vpnOn {
 		final = "direct"
 	}
+	// The remote resolver exists only with the primary VPN; a disabled vpn
+	// must not leave a dangling dns.final reference.
+	dnsFinal := "remote"
+	if !vpnOn {
+		dnsFinal = "direct"
+	}
 	generated := singbox.Config{
 		Log:       singbox.Log{Level: cfg.LogLevel},
 		Inbounds:  inbounds,
@@ -176,7 +182,7 @@ func Render(cfg config.Config, secrets config.Secrets, prefixes []netip.Prefix, 
 		DNS: singbox.DNS{
 			Servers:  servers,
 			Rules:    dnsRules(cfg, tunnels, vpnOn),
-			Final:    "remote",
+			Final:    dnsFinal,
 			Strategy: "prefer_ipv4",
 			// A shared IP must not inherit another connection's VPN selection.
 			ReverseMapping: len(tunnels) == 0,
